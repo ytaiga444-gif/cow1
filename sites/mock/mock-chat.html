@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>cow1 模擬チャット</title>
+<style>
+  body { font-family: "Yu Gothic UI", sans-serif; margin: 0; display: flex; flex-direction: column; height: 100vh; }
+  #log { flex: 1; overflow: auto; padding: 12px; background: #f6f6f6; }
+  .msg { margin: 8px 0; padding: 8px 12px; border-radius: 8px; max-width: 80%; white-space: pre-wrap; }
+  .user { background: #d8e8ff; margin-left: auto; }
+  .bot { background: #fff; border: 1px solid #ddd; }
+  pre { background: #222; color: #eee; padding: 8px; border-radius: 4px; overflow: auto; }
+  #bar { display: flex; gap: 8px; padding: 8px; border-top: 1px solid #ccc; }
+  #editor { flex: 1; min-height: 40px; border: 1px solid #999; padding: 6px; border-radius: 4px; }
+  #stop { display: none; }
+</style>
+</head>
+<body>
+<!--
+  CDP 操作の動作確認用の模擬ページ（Copilot とは無関係）。
+  - 入力欄は contenteditable（React 系 UI と同じく、Enter で送信、Shift+Enter で改行）
+  - 応答は 40ms ごとに少しずつ表示し、その間は停止ボタンを表示する
+  - 応答の中に FILE: 行とコードブロックを 1 つ含める
+  クエリ文字列（テスト用）:
+  - ?rerender=1500  … 1500ms 後に入力欄を作り直す（読み込み途中の仮の入力欄 → 本来の入力欄、を再現）
+  - ?noenter=1      … Enter では送信しない（送信ボタンのみ）
+-->
+<div id="log"></div>
+<div id="bar">
+  <div id="editor" contenteditable="true" role="textbox" aria-label="メッセージ入力"></div>
+  <button id="send" aria-label="送信">送信</button>
+  <button id="stop" aria-label="生成を停止">停止</button>
+</div>
+<script>
+  const params = new URLSearchParams(location.search);
+  const log = document.getElementById('log');
+  const sendBtn = document.getElementById('send');
+  const stopBtn = document.getElementById('stop');
+  let editor = document.getElementById('editor');
+  let timer = null;
+
+  const rerender = parseInt(params.get('rerender') || '0', 10);
+  let hydrated = rerender <= 0;   // 作り直しが終わるまでは送信を受け付けない（仮の入力欄）
+  if (rerender > 0) {
+    setTimeout(() => {
+      const fresh = document.createElement('div');
+      fresh.id = 'editor'; fresh.contentEditable = 'true';
+      fresh.setAttribute('role', 'textbox'); fresh.setAttribute('aria-label', 'メッセージ入力');
+      editor.replaceWith(fresh);   // 入力済みの内容は失われる
+      editor = fresh;
+      hydrated = true;
+    }, rerender);
+  }
+
+  function add(cls) {
+    const d = document.createElement('div');
+    d.className = 'msg ' + cls;
+    d.dataset.testid = cls === 'bot' ? 'bot-message' : 'user-message';
+    log.appendChild(d);
+    log.scrollTop = log.scrollHeight;
+    return d;
+  }
+
+  function submit() {
+    const text = editor.innerText.trim();
+    if (!text || timer || !hydrated) return;
+    add('user').textContent = text;
+    editor.innerHTML = '';
+
+    const bot = add('bot');
+    const body = document.createElement('div');
+    bot.appendChild(body);
+    const intro = '受信しました: ' + text + '\n\nFILE: hello.txt\n';
+    const code = 'Hello from mock\n<tag> & "quote"\n日本語の行\n';
+    let i = 0;
+    stopBtn.style.display = 'inline-block';
+    setTimeout(() => {
+      timer = setInterval(() => {
+        i += 3;
+        body.textContent = intro.slice(0, i);
+        if (i >= intro.length) {
+          clearInterval(timer); timer = null;
+          const pre = document.createElement('pre');
+          const c = document.createElement('code');
+          c.className = 'language-text';
+          c.textContent = code;
+          pre.appendChild(c);
+          bot.appendChild(pre);
+          if (params.get('style') === 'rich') appendRich(bot);
+          if (params.get('style') === 'editor') appendEditor(bot);
+          setTimeout(() => { stopBtn.style.display = 'none'; }, 300);
+        }
+      }, 40);
+    }, 500);
+  }
+
+  // ?style=rich: Copilot に近いマークアップ（太字の FILE:、インラインコードのパス、言語名とコピーボタン付きのコードブロック、DELETE:）
+  function appendRich(bot) {
+    const wrap = document.createElement('div');
+    wrap.innerHTML =
+      '<p>次のファイルを追加します。</p>' +
+      '<p><strong>FILE:</strong> <code>src/App.cs</code></p>' +
+      '<div class="code-block"><div class="code-header"><span>csharp</span><button aria-label="コピー">コピー</button></div>' +
+      '<pre><code class="language-csharp"></code></pre></div>' +
+      '<ul><li><p>DELETE: <code>old/Unused.cs</code></p></li></ul>';
+    wrap.querySelector('code.language-csharp').textContent =
+      'namespace Demo;\n\npublic static class App\n{\n    public static string Name => "デモ <App>";\n}\n';
+    bot.appendChild(wrap);
+  }
+
+  // ?style=editor: M365 Copilot のコード表示を再現（2026-12 の実画面の構造）
+  //   読み取り専用の textbox に div[data-line-number] と div[data-line-index] が交互に並ぶ。空行は data-line-empty + &nbsp;。
+  //   仮想スクロール: renderLines 行だけ DOM に置き、残りはスペーサー。コピーボタンは全文をクリップボードに書く。
+  //   &nocopy=1 でコードのコピーボタンを出さない。応答全体のコピーボタン（誤って押さないことの確認用）も置く。
+  const EDITOR_FILES = [
+    { path: 'HelloApp.csproj', lang: 'XML', renderLines: 4, text:
+      '<Project Sdk="Microsoft.NET.Sdk">\n\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n' +
+      '    <TargetFramework>net10.0</TargetFramework>\n    <Nullable>enable</Nullable>\n  </PropertyGroup>\n\n</Project>\n' },
+    { path: 'Program.cs', lang: 'C#', renderLines: 99, text: 'Console.WriteLine("Hello & <World>");\n' },
+  ];
+
+  function copyText(t) {
+    if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(t).catch(() => {}); return; }
+    const ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select();
+    document.execCommand('copy'); ta.remove();
+  }
+
+  function appendEditor(bot) {
+    const wrap = document.createElement('div');
+    const p0 = document.createElement('p'); p0.textContent = '変更点の要約: コンソールアプリを作成します。'; wrap.appendChild(p0);
+    for (const f of EDITOR_FILES) {
+      const p = document.createElement('p'); p.textContent = 'FILE: ' + f.path; wrap.appendChild(p);
+      const card = document.createElement('div'); card.className = 'card';
+      const hdr = document.createElement('div');
+      const lang = document.createElement('span'); lang.textContent = f.lang; hdr.appendChild(lang);
+      if (params.get('nocopy') !== '1') {
+        const cb = document.createElement('button'); cb.setAttribute('aria-label', 'コードをコピー'); cb.textContent = '⧉';
+        cb.addEventListener('click', () => copyText(f.text)); hdr.appendChild(cb);
+      }
+      const more = document.createElement('button'); more.setAttribute('aria-label', 'その他のオプション'); more.textContent = '…'; hdr.appendChild(more);
+      card.appendChild(hdr);
+
+      const root = document.createElement('div'); root.setAttribute('data-virtualized-code-find-root', 'true');
+      const tb = document.createElement('div');
+      for (const [k, v] of Object.entries({ role: 'textbox', 'aria-readonly': 'true', 'aria-multiline': 'true', 'aria-label': 'コード エディター' }))
+        tb.setAttribute(k, v);
+      const lines = f.text.replace(/\n$/, '').split('\n');
+      const shown = Math.min(lines.length, f.renderLines);
+      tb.style.cssText = 'font-family:Consolas;white-space:pre;overflow:auto;max-height:' + (shown < lines.length ? '70px' : 'none');
+      for (let i = 0; i < shown; i++) {
+        const num = document.createElement('div'); num.setAttribute('data-line-number', String(i + 1)); num.textContent = String(i + 1);
+        const ln = document.createElement('div'); ln.setAttribute('data-line-index', String(i));
+        if (lines[i] === '') { ln.setAttribute('data-line-empty', 'true'); ln.innerHTML = '&nbsp;'; }
+        else ln.textContent = lines[i].replace(/^ +/, (s) => '\u00a0'.repeat(s.length));   // 字下げは &nbsp;
+        tb.appendChild(num); tb.appendChild(ln);
+      }
+      if (shown < lines.length) { const sp = document.createElement('div'); sp.style.height = '300px'; tb.appendChild(sp); }
+      root.appendChild(tb); card.appendChild(root); wrap.appendChild(card);
+    }
+    bot.appendChild(wrap);
+    const msgCopy = document.createElement('button'); msgCopy.setAttribute('aria-label', 'コピー'); msgCopy.textContent = '応答をコピー';
+    msgCopy.addEventListener('click', () => copyText(bot.innerText)); bot.appendChild(msgCopy);
+  }
+
+  // 入力欄は作り直されることがあるので document で受ける
+  document.addEventListener('keydown', (e) => {
+    if (e.target.id !== 'editor') return;
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      if (params.get('noenter') !== '1') submit();
+    }
+  });
+  sendBtn.addEventListener('click', submit);
+  stopBtn.addEventListener('click', () => { clearInterval(timer); timer = null; stopBtn.style.display = 'none'; });
+</script>
+</body>
+</html>

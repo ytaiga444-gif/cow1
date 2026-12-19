@@ -1,0 +1,741 @@
+using Cow.Browser.Cdp;
+using Cow.Core;
+using Cow.Core.Chat;
+using Cow.Core.Files;
+using Cow.Core.Proposals;
+using Cow.Core.Sites;
+
+namespace Cow.App;
+
+/// <summary>
+/// メイン画面: 作業フォルダ（添付するファイルの選択）・会話・ファイル提案（差分確認→適用→元に戻す）。
+/// </summary>
+public sealed class MainForm : Form
+{
+    private readonly AppSettings _settings;
+    private readonly List<SiteDefinition> _sites;
+    private readonly FileLogger _log;
+    private readonly UserState _state;
+    private readonly PromptBuilder _prompt;
+
+    private CdpBrowserDriver? _driver;
+    private CopilotSession? _session;
+    private CancellationTokenSource? _cts;
+
+    private Workspace? _workspace;
+    private readonly Dictionary<string, string> _attachments = new(StringComparer.OrdinalIgnoreCase); // 相対パス → 内容
+    private ParseResult? _pendingParse;          // 作業フォルダ未選択のときに受け取った提案
+    private List<PlannedChange> _plan = [];
+    private bool _treeUpdating;
+
+    // ---- UI ----
+    private readonly ToolStripComboBox _cmbSite = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 220 };
+    private readonly ToolStripButton _btnConnect = new("接続");
+    private readonly ToolStripButton _btnNewChat = new("新しい会話");
+    private readonly ToolStripButton _btnShowBrowser = new("ブラウザを表示");
+    private readonly ToolStripButton _btnWorkspace = new("作業フォルダ…");
+    private readonly ToolStripButton _btnUndo = new("元に戻す（直前の適用）");
+    private readonly ToolStripDropDownButton _btnTools = new("診断");
+    private readonly ToolStripButton _btnCancel = new("中断") { Enabled = false };
+
+    private readonly SafeCheckTreeView _tree = new() { Dock = DockStyle.Fill, CheckBoxes = true, HideSelection = false, BorderStyle = BorderStyle.None };
+    private readonly Label _lblWorkspace = new() { Dock = DockStyle.Top, Height = 40, AutoEllipsis = true, Padding = new Padding(4), Text = "作業フォルダ: （未選択）" };
+    private readonly Label _lblAttach = new() { Dock = DockStyle.Bottom, Height = 22, Padding = new Padding(4, 3, 0, 0), Text = "添付: なし" };
+
+    private readonly RichTextBox _chat = NewViewer();
+    private readonly RichTextBox _logView = NewViewer();
+
+    private readonly NoToggleListView _lvPlan = new()
+    {
+        Dock = DockStyle.Fill, View = View.Details, CheckBoxes = true, FullRowSelect = true, GridLines = true, HideSelection = false,
+    };
+    private readonly Button _btnDiff = new() { Text = "差分を表示", AutoSize = true };
+    private readonly Button _btnApply = new() { Text = "チェックしたファイルを適用", AutoSize = true };
+    private readonly Button _btnDiscard = new() { Text = "破棄", AutoSize = true };
+    private readonly SplitContainer _splitChatPlan = new() { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, Panel2Collapsed = true };
+
+    private readonly TextBox _input = new()
+    {
+        Multiline = true, ScrollBars = ScrollBars.Vertical, AcceptsReturn = true, Dock = DockStyle.Fill,
+        Font = new Font("Yu Gothic UI", 10f), PlaceholderText = "Copilot への依頼（Ctrl+Enter で送信）",
+    };
+    private readonly Button _btnSend = new() { Text = "送信", Dock = DockStyle.Top, Height = 34 };
+    private readonly Button _btnPreview = new() { Text = "送信内容を確認…", Dock = DockStyle.Top, Height = 28 };
+    private readonly CheckBox _chkRules = new() { Text = "回答ルールを付ける", Dock = DockStyle.Top, Height = 24, Checked = true };
+    private readonly Label _lblCount = new() { Dock = DockStyle.Top, Height = 20, ForeColor = Color.DimGray };
+
+    private readonly ToolStripStatusLabel _status = new("未接続") { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
+    private readonly ToolStripStatusLabel _conn = new("●") { ForeColor = Color.Gray };
+
+    public MainForm()
+    {
+        string baseDir = AppContext.BaseDirectory;
+        _settings = AppSettings.Load(Path.Combine(baseDir, "settings.json"));
+        _log = new FileLogger(AppSettings.Expand(_settings.Log.Dir));
+        _log.Written += OnLogWritten;
+        _state = UserState.Load(UserState.DefaultPath);
+        _prompt = PromptBuilder.FromTemplates(Path.Combine(baseDir, "templates"));
+
+        var siteErrors = new List<string>();
+        _sites = SiteLoader.LoadAll(Path.Combine(baseDir, "sites"), siteErrors);
+        foreach (var e in siteErrors) _log.Error("サイト定義の読み込み失敗: " + e);
+
+        Text = $"COW1 {AboutForm.GetVersion()} (PoC)";
+        Width = 1280; Height = 860;
+        StartPosition = FormStartPosition.CenterScreen;
+        Font = new Font("Yu Gothic UI", 9.5f);
+
+        BuildLayout();
+        WireEvents();
+
+        foreach (var s in _sites) _cmbSite.Items.Add(new SiteItem(s));
+        int idx = _sites.FindIndex(s => s.Id == _settings.Site);
+        if (_cmbSite.Items.Count > 0) _cmbSite.SelectedIndex = Math.Max(0, idx);
+        _cmbSite.SelectedIndexChanged += async (_, _) => await ResetConnectionAsync();
+
+        AppendSystem($"サイト定義: {_sites.Count} 件 / Edge プロファイル: {AppSettings.Expand(_settings.Browser.UserDataDir)} / ポート: {_settings.Browser.DebugPort}");
+        if (_prompt.Rules.Length == 0) AppendSystem("⚠ templates/session-start.md が見つかりません。回答ルールなしで送信します。", Color.DarkOrange);
+
+        if (_state.LastWorkspace is { } last && Directory.Exists(last)) OpenWorkspace(last);
+        else AppendSystem("［作業フォルダ…］でファイルを書き込むフォルダを選んでください。");
+        UpdateUi();
+        UpdateCount();
+    }
+
+    private SiteDefinition? CurrentSite => (_cmbSite.SelectedItem as SiteItem)?.Site;
+
+    // ================= レイアウト =================
+
+    private void BuildLayout()
+    {
+        _btnTools.DropDownItems.Add("セレクタ診断", null, async (_, _) => await RunAsync("セレクタ診断", DiagnoseAsync));
+        _btnTools.DropDownItems.Add("画面調査", null, async (_, _) => await RunAsync("画面調査", SurveyAsync));
+        _btnTools.DropDownItems.Add("最後の応答を再解析", null, async (_, _) => await RunAsync("再解析", ReparseLastAsync));
+
+        var tool = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(4, 2, 4, 2) };
+        tool.Items.AddRange([
+            new ToolStripLabel("サイト:"), _cmbSite, _btnConnect, _btnNewChat, _btnShowBrowser,
+            new ToolStripSeparator(), _btnWorkspace, _btnUndo,
+            new ToolStripSeparator(), _btnTools, _btnCancel,
+        ]);
+
+        var help = new ToolStripDropDownButton("Help") { Alignment = ToolStripItemAlignment.Right };
+        help.DropDownItems.Add("About COW1...", null, (_, _) =>
+        {
+            using var about = new AboutForm(ViewerPath());
+            about.ShowDialog(this);
+        });
+        tool.Items.Add(help);
+
+        // 左: 作業フォルダのツリー
+        var btnRefresh = new Button { Text = "更新", Dock = DockStyle.Top, Height = 26 };
+        btnRefresh.Click += (_, _) => RefreshTree();
+        var left = new Panel { Dock = DockStyle.Fill };
+        left.Controls.Add(_tree);
+        left.Controls.Add(btnRefresh);
+        left.Controls.Add(_lblWorkspace);
+        left.Controls.Add(_lblAttach);
+
+        // 右上: 会話/ログ + ファイル提案
+        var tabs = new TabControl { Dock = DockStyle.Fill };
+        tabs.TabPages.Add(new TabPage("会話") { Controls = { _chat } });
+        tabs.TabPages.Add(new TabPage("ログ") { Controls = { _logView } });
+
+        _lvPlan.Columns.Add("操作", 70);
+        _lvPlan.Columns.Add("パス", 360);
+        _lvPlan.Columns.Add("変更", 90);
+        _lvPlan.Columns.Add("備考", 360);
+        var planButtons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 38, Padding = new Padding(2) };
+        planButtons.Controls.AddRange([_btnDiff, _btnApply, _btnDiscard]);
+        var planHeader = new Label
+        {
+            Dock = DockStyle.Top, Height = 22, Padding = new Padding(4, 3, 0, 0), Font = new Font(Font, FontStyle.Bold),
+            Text = "ファイル提案（ダブルクリックで差分。チェックしたものだけ書き込みます）",
+        };
+        _splitChatPlan.Panel1.Controls.Add(tabs);
+        _splitChatPlan.Panel2.Controls.Add(_lvPlan);
+        _splitChatPlan.Panel2.Controls.Add(planHeader);
+        _splitChatPlan.Panel2.Controls.Add(planButtons);
+
+        // 右下: 入力
+        var side = new Panel { Dock = DockStyle.Right, Width = 170, Padding = new Padding(4, 0, 0, 0) };
+        side.Controls.Add(_lblCount);
+        side.Controls.Add(_chkRules);
+        side.Controls.Add(_btnPreview);
+        side.Controls.Add(_btnSend);
+        var inputPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(4) };
+        inputPanel.Controls.Add(_input);
+        inputPanel.Controls.Add(side);
+
+        var right = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal };
+        right.Panel1.Controls.Add(_splitChatPlan);
+        right.Panel2.Controls.Add(inputPanel);
+
+        var main = new SplitContainer { Dock = DockStyle.Fill };
+        main.Panel1.Controls.Add(left);
+        main.Panel2.Controls.Add(right);
+
+        var statusStrip = new StatusStrip();
+        statusStrip.Items.AddRange([_conn, _status]);
+
+        Controls.Add(main);
+        Controls.Add(tool);
+        Controls.Add(statusStrip);
+
+        Load += (_, _) =>
+        {
+            main.SplitterDistance = 280;
+            right.SplitterDistance = Math.Max(200, right.Height - 160);
+            _splitChatPlan.SplitterDistance = Math.Max(150, _splitChatPlan.Height * 55 / 100);
+            _input.Focus();
+        };
+    }
+
+    private void WireEvents()
+    {
+        _btnConnect.Click += async (_, _) => await RunAsync("接続", async ct =>
+        {
+            await EnsureConnectedAsync(ct);
+            AppendSystem($"{CurrentSite!.DisplayName} に接続しました。");
+        });
+        _btnNewChat.Click += async (_, _) => await RunAsync("新しい会話", async ct =>
+        {
+            await EnsureConnectedAsync(ct);
+            await _session!.NewChatAsync(ct);
+            _chkRules.Checked = true;
+            AppendSystem("新しい会話を開始しました。次の送信に回答ルールを付けます。");
+        });
+        _btnShowBrowser.Click += async (_, _) => await RunAsync("ブラウザを表示", async ct =>
+        {
+            await EnsureDriverAsync(ct);
+            await _driver!.BringToFrontAsync(ct);
+        });
+        _btnWorkspace.Click += (_, _) => ChooseWorkspace();
+        _btnUndo.Click += (_, _) => UndoLast();
+        _btnCancel.Click += (_, _) => _cts?.Cancel();
+
+        _btnSend.Click += async (_, _) => await SendAsync(preview: false);
+        _btnPreview.Click += async (_, _) => await SendAsync(preview: true);
+        _input.KeyDown += async (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter && e.Control) { e.SuppressKeyPress = true; await SendAsync(preview: false); }
+        };
+        _input.TextChanged += (_, _) => UpdateCount();
+        _chkRules.CheckedChanged += (_, _) => UpdateCount();
+
+        _tree.AfterCheck += OnTreeAfterCheck;
+        _tree.NodeMouseDoubleClick += OnTreeNodeDoubleClick;
+
+        _lvPlan.ItemCheck += (_, e) =>
+        {
+            if (_lvPlan.Items[e.Index].Tag is PlannedChange { CanApply: false }) e.NewValue = CheckState.Unchecked;
+        };
+        _lvPlan.DoubleClick += (_, _) => ShowSelectedDiff();
+        _btnDiff.Click += (_, _) => ShowSelectedDiff();
+        _btnApply.Click += (_, _) => ApplyChecked();
+        _btnDiscard.Click += (_, _) =>
+        {
+            ClearPlan();
+            AppendSystem("ファイル提案を破棄しました。");
+        };
+
+        FormClosing += async (_, _) =>
+        {
+            _cts?.Cancel();
+            if (_driver is not null) await _driver.DisposeAsync(); // Edge 自体は閉じない
+        };
+    }
+
+    private static RichTextBox NewViewer() => new()
+    {
+        Dock = DockStyle.Fill, ReadOnly = true, BackColor = Color.White, BorderStyle = BorderStyle.None,
+        Font = new Font("Yu Gothic UI", 10f), DetectUrls = false, HideSelection = false,
+    };
+
+    // ================= 接続 =================
+
+    private async Task EnsureDriverAsync(CancellationToken ct)
+    {
+        var site = CurrentSite ?? throw new InvalidOperationException("サイト定義がありません（sites フォルダを確認）。");
+        _driver ??= new CdpBrowserDriver(new CdpBrowserOptions
+        {
+            EdgePath = _settings.Browser.EdgePath,
+            UserDataDir = AppSettings.Expand(_settings.Browser.UserDataDir),
+            Port = _settings.Browser.DebugPort,
+            StartUrl = site.StartUrl,
+            ReuseTabUrlPrefixes = site.EffectiveUrlMatch,
+        });
+        if (!_driver.IsConnected)
+        {
+            SetStatus("Edge に接続しています…");
+            await _driver.StartAsync(ct);
+            _log.Info(_driver.LaunchedProcess is null ? "既存の Edge に接続しました。" : "Edge を起動しました。");
+        }
+    }
+
+    private async Task EnsureConnectedAsync(CancellationToken ct)
+    {
+        await EnsureDriverAsync(ct);
+        _session ??= new CopilotSession(_driver!, CurrentSite!, _log);
+        await _session.WaitUntilReadyAsync(new Progress<string>(SetStatus), ct);
+    }
+
+    private async Task ResetConnectionAsync()
+    {
+        _cts?.Cancel();
+        _session = null;
+        if (_driver is not null) { await _driver.DisposeAsync(); _driver = null; }
+        _chkRules.Checked = true;
+        AppendSystem($"サイトを {CurrentSite?.DisplayName} に切り替えました。［接続］してください。");
+        UpdateUi();
+        UpdateCount();
+    }
+
+    // ================= 送信 =================
+
+    private string BuildPrompt(out List<Attachment> attachments)
+    {
+        attachments = _attachments.OrderBy(a => a.Key, StringComparer.OrdinalIgnoreCase).Select(a => new Attachment(a.Key, a.Value)).ToList();
+        return _prompt.Build(_input.Text, attachments, _chkRules.Checked);
+    }
+
+    private async Task SendAsync(bool preview)
+    {
+        if (_cts is not null) return;
+        string request = _input.Text.Trim();
+        if (request.Length == 0) { _input.Focus(); return; }
+
+        string prompt = BuildPrompt(out var attachments);
+        int max = CurrentSite?.Limits.MaxPromptChars ?? int.MaxValue;
+        if (prompt.Length > max)
+        {
+            MessageBox.Show(this, $"送信テキストが上限を超えています（{prompt.Length:N0} / {max:N0} 文字）。\n添付ファイルを減らしてください。（分割送信は未対応）",
+                "送信できません", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        if (preview)
+        {
+            using var f = new TextPreviewForm("送信内容の確認", prompt, "この内容で送信");
+            if (f.ShowDialog(this) != DialogResult.OK) return;
+        }
+
+        bool withRules = _chkRules.Checked;
+        await RunAsync("送信", async ct =>
+        {
+            await EnsureConnectedAsync(ct);
+            string shown = request + (attachments.Count > 0 ? $"\n［添付 {attachments.Count} 件: {string.Join(", ", attachments.Select(a => a.Path))}］" : "")
+                                   + (withRules ? "\n［回答ルール付き］" : "");
+            AppendMessage("あなた", Color.SteelBlue, shown);
+            _input.Clear();
+
+            var progress = new Progress<ChatProgress>(p => SetStatus(p.Phase switch
+            {
+                ChatPhase.Sending => "送信中…",
+                ChatPhase.WaitingFirstToken => $"応答待ち… ({p.Elapsed.TotalSeconds:F0} 秒)",
+                ChatPhase.Streaming => $"受信中… {p.Chars} 文字 ({p.Elapsed.TotalSeconds:F0} 秒)",
+                _ => $"完了 ({p.Elapsed.TotalSeconds:F1} 秒)",
+            }));
+
+            var resp = await _session!.SendAsync(prompt, progress, ct);
+            if (withRules) _chkRules.Checked = false;
+            _lastResponse = resp;
+            AppendMessage($"Copilot（{resp.Elapsed.TotalSeconds:F1} 秒）", Color.SeaGreen, resp.Text);
+            HandleProposals(ResponseParser.Parse(resp.Segments));
+        });
+    }
+
+    private ChatResponse? _lastResponse;
+
+    private Task ReparseLastAsync(CancellationToken ct)
+    {
+        if (_lastResponse is null) { AppendSystem("まだ応答がありません。"); return Task.CompletedTask; }
+        HandleProposals(ResponseParser.Parse(_lastResponse.Segments));
+        return Task.CompletedTask;
+    }
+
+    // ================= ファイル提案 =================
+
+    private void HandleProposals(ParseResult parsed)
+    {
+        foreach (var w in parsed.Warnings) AppendSystem("⚠ " + w, Color.DarkOrange);
+        if (parsed.IsEmpty) return;
+
+        if (_workspace is null)
+        {
+            _pendingParse = parsed;
+            AppendSystem($"ファイル提案が {parsed.Files.Count + parsed.Deletes.Count} 件ありますが、作業フォルダが未選択です。［作業フォルダ…］で選ぶと一覧に表示します。", Color.DarkOrange);
+            return;
+        }
+        ShowPlan(_workspace.Plan(parsed));
+    }
+
+    private void ShowPlan(List<PlannedChange> plan)
+    {
+        _plan = plan;
+        _lvPlan.BeginUpdate();
+        _lvPlan.Items.Clear();
+        foreach (var c in plan)
+        {
+            var item = new ListViewItem([
+                c.KindLabel, c.Path,
+                c.Kind switch { ChangeKind.Create => $"+{c.Added}", ChangeKind.Modify => $"+{c.Added} -{c.Removed}", ChangeKind.Delete => $"-{c.Removed}", _ => "" },
+                c.Error ?? (c.Warning is not null ? "⚠ " + c.Warning : c.Format is null ? "" : $"{c.Format.EncodingName} / {c.Format.NewLineName}"),
+            ]) { Tag = c, Checked = c.CanApply && c.Warning is null };
+            item.ForeColor = c.Kind switch
+            {
+                ChangeKind.Create => Color.DarkGreen,
+                ChangeKind.Delete => Color.DarkRed,
+                ChangeKind.Invalid => Color.Firebrick,
+                ChangeKind.Unchanged => Color.Gray,
+                _ => Color.Black,
+            };
+            _lvPlan.Items.Add(item);
+        }
+        _lvPlan.EndUpdate();
+        _splitChatPlan.Panel2Collapsed = plan.Count == 0;
+
+        string Count(ChangeKind k) => plan.Count(c => c.Kind == k).ToString();
+        AppendSystem($"ファイル提案 {plan.Count} 件（新規 {Count(ChangeKind.Create)}・更新 {Count(ChangeKind.Modify)}・削除 {Count(ChangeKind.Delete)}・"
+                   + $"変更なし {Count(ChangeKind.Unchanged)}・不可 {Count(ChangeKind.Invalid)}）。差分を確認して［適用］してください。", Color.DarkSlateBlue);
+        UpdateUi();
+    }
+
+    private void ClearPlan()
+    {
+        _plan = [];
+        _lvPlan.Items.Clear();
+        _splitChatPlan.Panel2Collapsed = true;
+        UpdateUi();
+    }
+
+    private void ShowSelectedDiff()
+    {
+        var item = _lvPlan.SelectedItems.Cast<ListViewItem>().FirstOrDefault() ?? _lvPlan.Items.Cast<ListViewItem>().FirstOrDefault();
+        if (item?.Tag is not PlannedChange c) return;
+        using var f = new DiffForm(c);
+        f.ShowDialog(this);
+    }
+
+    private void ApplyChecked()
+    {
+        if (_workspace is null) return;
+        var selected = _lvPlan.CheckedItems.Cast<ListViewItem>().Select(i => (PlannedChange)i.Tag!).Where(c => c.CanApply).ToList();
+        if (selected.Count == 0) { MessageBox.Show(this, "適用するファイルにチェックを付けてください。", Text); return; }
+
+        string list = string.Join("\n", selected.Take(15).Select(c => $"  {c.KindLabel}  {c.Path}")) + (selected.Count > 15 ? $"\n  …ほか {selected.Count - 15} 件" : "");
+        if (MessageBox.Show(this, $"{_workspace.Root}\nに次の {selected.Count} 件を書き込みます。\n\n{list}\n\n元のファイルは .cow/backup に退避され、［元に戻す］で戻せます。",
+                "適用の確認", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+
+        try
+        {
+            var r = _workspace.Apply(selected);
+            _log.Info($"適用: {r.BackupId} 新規 {r.Created} 更新 {r.Modified} 削除 {r.Deleted}");
+            AppendSystem($"✔ 適用しました（新規 {r.Created}・更新 {r.Modified}・削除 {r.Deleted}）。バックアップ: .cow/backup/{r.BackupId}", Color.SeaGreen);
+            ClearPlan();
+            RefreshTree();
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            _log.Error("適用に失敗: " + ex);
+            MessageBox.Show(this, ex.Message, "適用できませんでした", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            RefreshTree();
+        }
+    }
+
+    private void UndoLast()
+    {
+        if (_workspace is null) return;
+        var last = _workspace.ListBackups().FirstOrDefault();
+        if (last.Id is null) { MessageBox.Show(this, "元に戻せる適用はありません。", Text); return; }
+        if (MessageBox.Show(this, $"{last.Time:yyyy/MM/dd HH:mm:ss} の適用（{last.Count} 件）を元に戻します。\n適用後に手で変更したファイルはそのまま残します。",
+                "元に戻す", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+        try
+        {
+            var r = _workspace.Undo(last.Id);
+            AppendSystem($"↩ 元に戻しました（復元 {r.Restored.Count}・削除 {r.Removed.Count}・スキップ {r.Skipped.Count}）。", Color.SteelBlue);
+            foreach (var s in r.Skipped) AppendSystem("⚠ スキップ: " + s, Color.DarkOrange);
+            _log.Info($"元に戻す: {r.BackupId}");
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            MessageBox.Show(this, ex.Message, "元に戻せませんでした", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        RefreshTree();
+    }
+
+    // ================= 作業フォルダ =================
+
+    private void ChooseWorkspace()
+    {
+        using var dlg = new FolderBrowserDialog
+        {
+            Description = "ファイルを読み書きする作業フォルダを選んでください",
+            UseDescriptionForTitle = true,
+            InitialDirectory = _workspace?.Root ?? _state.LastWorkspace ?? "",
+        };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+
+        string path = dlg.SelectedPath;
+        if (string.Equals(Path.GetPathRoot(path)?.TrimEnd('\\'), path.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) &&
+            MessageBox.Show(this, "ドライブ直下が選ばれています。本当にこのフォルダを作業フォルダにしますか？", Text,
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+
+        OpenWorkspace(path);
+    }
+
+    private void OpenWorkspace(string path)
+    {
+        try
+        {
+            _workspace = new Workspace(path, _settings.Workspace);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            AppendSystem($"⚠ 作業フォルダを開けません: {ex.Message}", Color.Firebrick);
+            return;
+        }
+        _state.LastWorkspace = _workspace.Root;
+        try { _state.Save(UserState.DefaultPath); } catch (IOException) { }
+
+        _attachments.Clear();
+        ClearPlan();
+        RefreshTree();
+        AppendSystem($"作業フォルダ: {_workspace.Root}");
+
+        if (_pendingParse is { } p)
+        {
+            _pendingParse = null;
+            ShowPlan(_workspace.Plan(p));
+        }
+    }
+
+    private void RefreshTree()
+    {
+        _lblWorkspace.Text = _workspace is null ? "作業フォルダ: （未選択）" : "作業フォルダ:\n" + _workspace.Root;
+        if (_workspace is null) return;
+
+        List<string> files;
+        try { files = _workspace.EnumerateFiles(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            AppendSystem("⚠ ファイル一覧を取得できません: " + ex.Message, Color.Firebrick);
+            return;
+        }
+
+        // 消えたファイルは添付から外し、残っているものは読み直す（適用で内容が変わるため）
+        foreach (var key in _attachments.Keys.ToList())
+        {
+            var t = files.Contains(key, StringComparer.OrdinalIgnoreCase) ? _workspace.ReadText(key, out _) : null;
+            if (t is null) _attachments.Remove(key); else _attachments[key] = t.Text;
+        }
+
+        _treeUpdating = true;
+        _tree.BeginUpdate();
+        _tree.Nodes.Clear();
+        foreach (var f in files)
+        {
+            var parts = f.Split('/');
+            var nodes = _tree.Nodes;
+            for (int i = 0; i < parts.Length; i++)
+            {
+                bool isFile = i == parts.Length - 1;
+                string key = (isFile ? "f:" : "d:") + string.Join("/", parts[..(i + 1)]);
+                var node = nodes[key] ?? nodes.Add(key, parts[i]);
+                if (isFile)
+                {
+                    node.Tag = f;
+                    node.Checked = _attachments.ContainsKey(f);
+                }
+                else node.ForeColor = Color.SteelBlue;
+                nodes = node.Nodes;
+            }
+        }
+        _tree.EndUpdate();
+        _treeUpdating = false;
+        if (files.Count >= _settings.Workspace.MaxTreeFiles)
+            AppendSystem($"⚠ ファイルが多いため、先頭の {_settings.Workspace.MaxTreeFiles} 件だけ表示しています。", Color.DarkOrange);
+        UpdateCount();
+    }
+
+    private void OnTreeAfterCheck(object? sender, TreeViewEventArgs e)
+    {
+        if (_treeUpdating || e.Node is null) return;
+        _treeUpdating = true;
+        try { SetChecked(e.Node, e.Node.Checked); }
+        finally { _treeUpdating = false; }
+        UpdateCount();
+    }
+
+    /// <summary>ファイル名のダブルクリックで、設定のビューア（既定はメモ帳）で開く。チェックボックス上は対象外。</summary>
+    private void OnTreeNodeDoubleClick(object? sender, TreeNodeMouseClickEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left || e.Node?.Tag is not string rel || _workspace is null) return;
+        var hit = _tree.HitTest(e.Location);
+        if (hit.Location is TreeViewHitTestLocations.StateImage or TreeViewHitTestLocations.PlusMinus) return;
+
+        if (!_workspace.TryResolve(rel, out var full, out _, out var err) || !File.Exists(full))
+        {
+            AppendSystem($"⚠ 開けません: {rel}（{err ?? "ファイルがありません"}）", Color.DarkOrange);
+            return;
+        }
+        string viewer = ViewerPath();
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo(viewer) { UseShellExecute = false };
+            psi.ArgumentList.Add(full);
+            System.Diagnostics.Process.Start(psi);
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            AppendSystem($"⚠ {viewer} を起動できません: {ex.Message}（settings.json の viewer を確認してください）", Color.Firebrick);
+        }
+    }
+
+    private string ViewerPath() =>
+        AppSettings.Expand(string.IsNullOrWhiteSpace(_settings.Viewer) ? "notepad.exe" : _settings.Viewer);
+
+    private void SetChecked(TreeNode node, bool on)
+    {
+        node.Checked = on;
+        if (node.Tag is string rel)
+        {
+            if (!on) { _attachments.Remove(rel); return; }
+            string? err = "作業フォルダが未選択です。";
+            var t = _workspace?.ReadText(rel, out err);
+            if (t is null)
+            {
+                node.Checked = false;
+                AppendSystem($"⚠ 添付できません: {rel}（{err}）", Color.DarkOrange);
+            }
+            else _attachments[rel] = t.Text;
+            return;
+        }
+        foreach (TreeNode child in node.Nodes) SetChecked(child, on);
+    }
+
+    // ================= 診断 =================
+
+    private async Task DiagnoseAsync(CancellationToken ct)
+    {
+        await EnsureDriverAsync(ct);
+        var session = _session ?? new CopilotSession(_driver!, CurrentSite!, _log);
+        var checks = await session.DiagnoseAsync(ct);
+        var sb = new System.Text.StringBuilder();
+        foreach (var g in checks.GroupBy(c => c.Key))
+        {
+            bool ok = g.Any(c => c.Count > 0);
+            sb.AppendLine($"{(ok ? "✔" : "✘")} {g.Key}");
+            foreach (var c in g)
+                sb.AppendLine(c.Error is not null
+                    ? $"    ⚠ {c.Selector}  → セレクタ不正: {c.Error}"
+                    : $"    {(c.Count > 0 ? "●" : "○")} {c.Selector}  → 一致 {c.Count}（表示 {c.Visible}）");
+        }
+        AppendCode("セレクタ診断（● = 一致あり。各キーは上から順に使われる）", sb.ToString());
+    }
+
+    private async Task SurveyAsync(CancellationToken ct)
+    {
+        await EnsureDriverAsync(ct);
+        var session = _session ?? new CopilotSession(_driver!, CurrentSite!, _log);
+        string json = await session.SurveyAsync(ct);
+        AppendCode("画面調査（セレクタ決めの参考。応答が表示された状態で実行すると responseItem の候補が見つけやすい）", json);
+    }
+
+    // ================= 共通 =================
+
+    /// <summary>非同期処理を 1 つずつ実行する。中断・エラー表示を共通化。</summary>
+    private async Task RunAsync(string label, Func<CancellationToken, Task> action)
+    {
+        if (_cts is not null) return;
+        _cts = new CancellationTokenSource();
+        UpdateUi();
+        SetStatus(label + "…");
+        try
+        {
+            await action(_cts.Token);
+            if (_status.Text == label + "…") SetStatus("待機中");
+        }
+        catch (OperationCanceledException)
+        {
+            SetStatus("中断しました");
+            _log.Warn($"{label}: 中断");
+        }
+        catch (Exception ex)
+        {
+            SetStatus("エラー: " + ex.Message);
+            AppendSystem($"⚠ {label} に失敗しました: {ex.Message}", Color.Firebrick);
+            _log.Error($"{label}: {ex}");
+        }
+        finally
+        {
+            _cts.Dispose();
+            _cts = null;
+            UpdateUi();
+        }
+    }
+
+    private void UpdateUi()
+    {
+        bool busy = _cts is not null;
+        bool connected = _driver?.IsConnected == true;
+        foreach (var b in new ToolStripItem[] { _btnConnect, _btnNewChat, _btnShowBrowser, _btnTools, _cmbSite, _btnWorkspace })
+            b.Enabled = !busy;
+        _btnUndo.Enabled = !busy && _workspace is not null;
+        _btnSend.Enabled = _btnPreview.Enabled = !busy;
+        _btnApply.Enabled = _btnDiscard.Enabled = _btnDiff.Enabled = !busy && _plan.Count > 0;
+        _btnCancel.Enabled = busy;
+        _conn.ForeColor = connected ? Color.SeaGreen : Color.Gray;
+        _conn.ToolTipText = connected ? "Edge に接続中" : "未接続";
+    }
+
+    private void UpdateCount()
+    {
+        int chars = BuildPrompt(out var att).Length;
+        int max = CurrentSite?.Limits.MaxPromptChars ?? 0;
+        _lblCount.Text = $"{chars:N0} / {max:N0} 文字";
+        _lblCount.ForeColor = max > 0 && chars > max ? Color.Firebrick : Color.DimGray;
+        _lblAttach.Text = att.Count == 0 ? "添付: なし" : $"添付: {att.Count} 件 / {att.Sum(a => a.Text.Length):N0} 文字";
+    }
+
+    private void SetStatus(string s) => _status.Text = s;
+
+    private void AppendSystem(string text, Color? color = null)
+        => Append(_chat, $"{DateTime.Now:HH:mm:ss}  {text}\n\n", color ?? Color.DimGray, _chat.Font);
+
+    private void AppendMessage(string who, Color color, string body)
+    {
+        Append(_chat, $"{who}  {DateTime.Now:HH:mm:ss}\n", color, new Font(_chat.Font, FontStyle.Bold));
+        Append(_chat, body.TrimEnd() + "\n\n", Color.Black, _chat.Font);
+    }
+
+    private void AppendCode(string title, string code)
+    {
+        Append(_chat, title + "\n", Color.DarkSlateGray, new Font(_chat.Font, FontStyle.Bold));
+        Append(_chat, code.TrimEnd('\n') + "\n", Color.Black, new Font("Consolas", 9.5f), Color.FromArgb(242, 242, 242));
+        Append(_chat, "\n", Color.Black, _chat.Font);
+    }
+
+    private static void Append(RichTextBox box, string text, Color color, Font font, Color? back = null)
+    {
+        box.SelectionStart = box.TextLength;
+        box.SelectionLength = 0;
+        box.SelectionColor = color;
+        box.SelectionFont = font;
+        box.SelectionBackColor = back ?? box.BackColor;
+        box.AppendText(text);
+        box.ScrollToCaret();
+    }
+
+    private void OnLogWritten(DateTime t, LogLevel level, string message)
+    {
+        if (IsDisposed) return;
+        if (InvokeRequired) { BeginInvoke(() => OnLogWritten(t, level, message)); return; }
+        var color = level switch { LogLevel.Error => Color.Firebrick, LogLevel.Warn => Color.DarkOrange, LogLevel.Debug => Color.Gray, _ => Color.Black };
+        Append(_logView, $"{t:HH:mm:ss.fff} [{level}] {message}\n", color, new Font("Consolas", 9f));
+    }
+
+    private sealed record SiteItem(SiteDefinition Site)
+    {
+        public override string ToString() => Site.DisplayName;
+    }
+}

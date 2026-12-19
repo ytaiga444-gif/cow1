@@ -1,0 +1,22 @@
+// cow1 設定ファイル（exe と同じフォルダに置く）。%VAR% は環境変数に展開される。
+{
+  "browser": {
+    "driver": "cdp",
+    "edgePath": "",                                    // 空なら自動検出
+    "userDataDir": "%LOCALAPPDATA%\\cow1\\edge-profile", // エージェント専用の Edge プロファイル
+    "debugPort": 9333
+  },
+  "site": "m365-copilot",                              // sites/<id>.json
+  "workspace": {
+    // "name/" = どの階層でもそのフォルダ、"*.ext" = ファイル名、"a/b/*" = 相対パス。.cow/ は常に除外
+    "exclude": [ ".git/", ".vs/", "bin/", "obj/", "node_modules/", "*.exe", "*.dll", "*.pdb", "*.zip" ],
+    "newFileEncoding": "utf-8",                        // utf-8 | utf-8-bom | shift_jis（既存ファイルは元の文字コードを保つ）
+    "newFileLineEnding": "crlf",                       // crlf | lf（既存ファイルは元の改行を保つ）
+    "maxFileBytes": 1048576,
+    "maxTreeFiles": 5000
+  },
+  "viewer": "notepad.exe",                             // ファイルツリーでダブルクリックしたファイルを開くプログラム
+  "log": {
+    "dir": "%LOCALAPPDATA%\\cow1\\logs"
+  }
+}

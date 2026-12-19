@@ -1,0 +1,79 @@
+// Microsoft 365 Copilot Chat（職場アカウント、エンタープライズデータ保護）
+//
+// 注意: 下記セレクタは実画面で未検証の「推測値」。
+// ログイン後にアプリの「画面調査」「セレクタ診断」を実行し、実際の画面に合わせて直すこと。
+// 各キーは配列の先頭から順に試す（UI の言語違い・画面変更に備えて複数書ける）。
+{
+  "id": "m365-copilot",
+  "displayName": "Microsoft 365 Copilot Chat",
+  "startUrl": "https://m365.cloud.microsoft/chat",
+  // サイト内とみなす URL。m365.cloud.microsoft/chat は copilot.cloud.microsoft/chat/... にリダイレクトされる
+  "urlMatch": [
+    "https://copilot.cloud.microsoft/",
+    "https://m365.cloud.microsoft/"
+  ],
+  "selectors": {
+    "input": [
+      "#m365-chat-editor-target-element",
+      "[contenteditable='true'][role='textbox']",
+      "textarea"
+    ],
+    "sendButton": [
+      "button[aria-label='送信']",
+      "button[aria-label='Send']",
+      "button[type='submit']"
+    ],
+    "stopButton": [
+      "button[aria-label*='停止']",
+      "button[aria-label*='Stop']"
+    ],
+    "responseItem": [
+      "[data-testid='copilot-message-reply-div']",
+      "[data-testid='markdown-reply']",
+      "[data-content='ai-message']"
+    ],
+    // コードブロック: Copilot は独自のコードエディター（読み取り専用の textbox、1 行ずつ div[data-line-index]）で表示する
+    "codeBlock": [
+      "div[role='textbox'][aria-readonly='true'][aria-multiline='true']",
+      "pre code"
+    ],
+    "codeLine": [
+      "[data-line-index]"
+    ],
+    // コードブロックの近くのコピーボタン（押して全文を受け取る。仮想スクロールで画面外の行が無くても全文が取れる）
+    "codeCopyButton": [
+      "button[aria-label*='コピー']",
+      "button[aria-label*='Copy']",
+      "button[title*='コピー']",
+      "button[title*='Copy']",
+      "[role='button'][aria-label*='コピー']",
+      "[role='button'][aria-label*='Copy']"
+    ],
+    "newChatButton": [
+      "button[aria-label='新しいチャット']",
+      "button[aria-label='New chat']"
+    ],
+    // （任意）表示中は読み込み中とみなす要素。分かれば追加する
+    "loading": []
+  },
+  "submit": "enter",
+  // 応答の先頭に付く読み上げ用の見出しを除く
+  "textCleanup": [
+    "\\A\\s*(Copilot said|Copilot の発言|Copilot が言いました)\\s*[:：]\\s*"
+  ],
+  // 読み込み途中で仮の入力欄が出て、後から作り直されるため、入力欄が同じ要素のまま一定時間続くのを待つ
+  "ready": {
+    "stableMillis": 3000,
+    "timeoutSeconds": 60,
+    "submitConfirmSeconds": 10
+  },
+  "completion": {
+    "stableMillis": 2500,
+    "firstResponseTimeoutSeconds": 90,
+    "timeoutSeconds": 300,
+    "pollMillis": 500
+  },
+  "limits": {
+    "maxPromptChars": 12000
+  }
+}

@@ -1,0 +1,35 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>cow1</AssemblyName>
+    <RootNamespace>Cow.App</RootNamespace>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <!-- バージョン情報画面はここの値を表示する -->
+    <Version>0.50</Version>
+    <Product>COW1 (Copilot Wrapper 1)</Product>
+    <Authors>ytaiga444-gif</Authors>
+    <Copyright>Copyright (c) 2026 ytaiga444-gif</Copyright>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Cow.Browser\Cow.Browser.csproj" />
+    <ProjectReference Include="..\Cow.Core\Cow.Core.csproj" />
+  </ItemGroup>
+
+  <!-- 設定ファイルとサイト定義は再ビルドなしで編集できるよう、exe の隣に置く -->
+  <ItemGroup>
+    <None Include="..\..\settings.json" Link="settings.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\sites\**\*" LinkBase="sites" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\templates\**\*" LinkBase="templates" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\LICENSE.txt" Link="LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 模擬ページは開発時のビルド出力にだけ置き、配布（publish）には含めない -->
+    <None Update="..\..\sites\mock.json;..\..\sites\mock\**\*" CopyToPublishDirectory="Never" />
+  </ItemGroup>
+
+</Project>

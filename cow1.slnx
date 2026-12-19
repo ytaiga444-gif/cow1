@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Cow.App/Cow.App.csproj" />
+    <Project Path="src/Cow.Browser/Cow.Browser.csproj" />
+    <Project Path="src/Cow.Core/Cow.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Cow.Tests/Cow.Tests.csproj" />
+  </Folder>
+</Solution>

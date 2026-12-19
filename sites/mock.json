@@ -1,0 +1,20 @@
+// 動作確認用の模擬チャット（sites/mock/mock-chat.html）。Copilot につながずに CDP の流れを試せる。
+{
+  "id": "mock",
+  "displayName": "模擬チャット（動作確認用）",
+  "startUrl": "{siteDir}/mock/mock-chat.html",
+  "selectors": {
+    "input":         ["#editor"],
+    "sendButton":    ["#send"],
+    "stopButton":    ["#stop"],
+    "responseItem":  ["[data-testid='bot-message']"],
+    "codeBlock":     ["div[role='textbox'][aria-readonly='true'][aria-multiline='true']", "pre code"],
+    "codeLine":      ["[data-line-index]"],
+    "codeCopyButton": ["button[aria-label*='コピー']"],
+    "newChatButton": []
+  },
+  "submit": "enter",
+  "ready": { "stableMillis": 500, "timeoutSeconds": 10, "submitConfirmSeconds": 8 },
+  "completion": { "stableMillis": 800, "firstResponseTimeoutSeconds": 10, "timeoutSeconds": 30, "pollMillis": 200 },
+  "limits": { "maxPromptChars": 12000 }
+}

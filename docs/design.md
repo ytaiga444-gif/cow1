@@ -1,0 +1,398 @@
+# cow1 設計書
+
+- 版: 0.2（2026-12-19）
+- 状態: Phase 1 まで実装・実機確認済み。アプリのバージョンは 0.50 (PoC)
+- 名称: 現在の表記は `COW1 (Copilot Wrapper 1)`（exe 名は `cow1`）。正式名は初期リリース時に確定する（後述の「商標」を参照）
+
+---
+
+## 1. 目的と背景
+
+コーディングエージェント（Claude Code、GitHub Copilot Agent など）は使えないが、ブラウザから
+**Microsoft Copilot（エンタープライズデータ保護付き）** は使える、という環境で、
+Copilot を「頭脳」として使い、**ファイルの作成・更新は手元のアプリが行う** 対話型の
+コーディング支援ツールを作る。
+
+```
+ 人 ──(仕様・指示)──▶ cow1 ──(ブラウザ操作)──▶ Copilot Web
+ 人 ◀─(提案・確認)─── cow1 ◀─(応答テキスト)── Copilot Web
+                        │
+                        └─(人が承認したものだけ)─▶ ローカルのファイル
+```
+
+### 1.1 方針
+
+| 項目 | 方針 |
+|---|---|
+| 言語・基盤 | C# / .NET 10 / WinForms |
+| 外部ライブラリ | 原則使わない。BCL（`ClientWebSocket`、`System.Text.Json` など）で作る |
+| 対話 | 人との対話が中心。ファイルへの書き込みは必ず人の承認を経る |
+| 配布 | AS-IS のフリーソフト。MIT License で GitHub 公開を予定 |
+| バージョン管理 | 初期リリースまでは使わない |
+
+### 1.2 やらないこと（初期スコープ外）
+
+- Copilot API（Graph など）の利用。あくまでブラウザ画面を操作する
+- 人の承認なしでのファイル書き込みやコマンド実行
+- Edge のサイドバーにある Copilot の操作（Web 版の Copilot をタブで開いて使う）
+- 複数の AI サービスへの同時対応（設定ファイルで切り替えられる設計にはしておく）
+
+---
+
+## 2. 前提環境
+
+| 項目 | 開発環境（確認済み） | 利用環境（想定） |
+|---|---|---|
+| OS | Windows 11 | Windows 10/11 |
+| .NET | SDK 10.0.405 | 不要（自己完結型で配布する。§10） |
+| Edge | 159 | 会社管理の Edge |
+| WebView2 ランタイム | 159 | Windows 11 は標準搭載 |
+| Edge ポリシー | なし | 不明。`RemoteDebuggingAllowed` が無効にされている可能性あり |
+
+---
+
+## 3. 全体構成
+
+### 3.1 ソリューション構成
+
+```
+cow1/
+├─ docs/                     設計書など
+├─ src/
+│  ├─ Cow.App/               WinForms アプリ（exe）。画面と、各部品の組み立て
+│  ├─ Cow.Core/              エージェント処理・応答の解析・ファイル操作・設定（UI に依存しない）
+│  ├─ Cow.Browser/           IBrowserDriver の定義と、CDP による実装（外部依存なし）
+│  └─ Cow.Browser.WebView2/  WebView2 による実装（任意。§5.4）
+├─ sites/                    サイト定義（セレクタなど）。JSON
+├─ templates/                Copilot に送る指示文のテンプレート。Markdown
+└─ tests/                    （§11 を参照）
+```
+
+依存の向きは `App → Core → Browser（抽象）← Browser.WebView2` とする。
+`Cow.Core` と `Cow.Browser` は外部依存ゼロに保つ。
+
+### 3.2 主な部品
+
+| 部品 | 役割 |
+|---|---|
+| `IBrowserDriver` | ブラウザ操作の抽象。ページを開く、テキストを入力する、JS を評価する |
+| `CdpBrowserDriver` | Edge を専用のユーザーデータフォルダで起動し、CDP で操作する |
+| `WebView2BrowserDriver` | アプリ内に WebView2 を埋め込んで操作する |
+| `CopilotSession` | サイト定義に従って、Copilot へのメッセージ送信・完了待ち・応答取得を行う |
+| `PromptBuilder` | テンプレートとユーザーの指示、添付するファイルから送信テキストを作る |
+| `ResponseParser` | 応答から「ファイル提案」を取り出す（§6） |
+| `Workspace` | 作業フォルダの範囲内に限ったファイルの読み書き、バックアップ、差分 |
+| `AgentController` | 対話の状態遷移を管理する（§7） |
+| `CommandRunner` | ビルドなど、許可されたコマンドの実行（Phase 3） |
+
+---
+
+## 4. 画面（対話インターフェース）
+
+```
+┌───────────────────────────────────────────────────────────────┐
+│ [作業フォルダ: C:\work\foo ▼] [サイト: m365 ▼] [新しい会話] [⚙] │
+├──────────────┬────────────────────────────────────────────────┤
+│ ファイルツリー │ 会話                                           │
+│ ☐ src/       │  👤 ○○を作って                                   │
+│  ☑ A.cs      │  🤖 （Copilot の応答・要約）                       │
+│  ☐ B.cs      │  ┌ ファイル提案 ───────────────────────────┐ │
+│              │  │ ☑ 新規  src/Foo.cs        [差分] [内容]    │ │
+│ (☑ = 次の送信 │  │ ☑ 更新  src/A.cs  +12 -3  [差分] [内容]    │ │
+│  に添付)      │  │        [適用] [やり直しを依頼] [破棄]      │ │
+│              │  └──────────────────────────────────────────┘ │
+│              ├────────────────────────────────────────────────┤
+│              │ [入力欄（複数行）]                  [送信 Ctrl+Enter] │
+├──────────────┴────────────────────────────────────────────────┤
+│ 状態: 応答待ち… (12 秒)   [中断]                     ログ ▲      │
+└───────────────────────────────────────────────────────────────┘
+```
+
+- **会話**: 人の入力、Copilot の応答、ファイル提案をカードとして時系列に並べる
+- **差分表示**: 簡単な行単位の差分（LCS）を自前で実装し、別ウィンドウで表示する
+- **ファイルツリー**: チェックしたファイルの内容を、次の送信に添付する
+- **ブラウザ**: CDP 方式では別ウィンドウの Edge。WebView2 方式ではタブ、または分割表示。
+  ログインや CAPTCHA の対応のため、**ブラウザは常に人が見て操作できるようにする**
+- **ログ**: 送ったテキスト、受け取った応答、ブラウザ操作の結果を時系列で表示し、ファイルにも保存する
+
+---
+
+## 5. ブラウザ操作
+
+### 5.1 抽象インターフェース
+
+```csharp
+public interface IBrowserDriver : IAsyncDisposable
+{
+    Task StartAsync(CancellationToken ct);                        // 起動・接続
+    Task NavigateAsync(string url, CancellationToken ct);
+    Task<JsonElement> EvaluateAsync(string script, CancellationToken ct); // JS を評価して結果を JSON で返す
+    Task InsertTextAsync(string text, CancellationToken ct);      // フォーカス中の要素にテキストを入れる
+    Task PressKeyAsync(string key, CancellationToken ct);         // Enter など
+    Task ClickAsync(string selector, CancellationToken ct);
+    Task BringToFrontAsync(CancellationToken ct);                 // ログインなどで人に見せる
+}
+```
+
+`CopilotSession` は、このインターフェースとサイト定義（§5.5）だけを使う。
+実装を差し替えても上位の処理は変わらない。
+
+### 5.2 CDP 方式（既定。外部依存ゼロ）
+
+- 次のように Edge を起動する（設定で変更できる）
+
+  ```
+  msedge.exe --remote-debugging-port=<port> --user-data-dir=<専用フォルダ> --no-first-run <url>
+  ```
+
+- 専用フォルダの既定は `%LOCALAPPDATA%\cow1\edge-profile`。最初の 1 回だけ人がログインする
+- 起動時に `http://127.0.0.1:<port>/json/version` を確認する。応答があれば既存の Edge に接続し、なければ起動する
+- 操作するタブは `Target.createTarget` で作り、その targetId を覚えておく。人のタブには触らない
+- 使う CDP コマンド: `Runtime.evaluate`（`returnByValue` と `awaitPromise` を使う）、`Input.insertText`、
+  `Input.dispatchKeyEvent`、`Page.navigate`、`Page.bringToFront`、`Target.*`
+- テキスト入力には `Input.insertText` を使う。React などで作られた入力欄は、
+  JS で `value` を書き換えても反映されないことが多いため、実際のキー入力に近い方法を使う
+- 待ち受けポートは 127.0.0.1 だけ。使用中なら別のポートにする
+
+**リスク**: Edge のポリシー `RemoteDebuggingAllowed=false` が配られた環境では使えない。そのときは §5.4 の方式に切り替える。
+
+### 5.3 ログインと条件付きアクセス
+
+- 起動したら、サイト定義の `loggedInCheck` で入力欄があるかを判定する。
+  なければ「ブラウザでログインしてください」と表示してブラウザを前面に出し、ログインできるまで定期的に確認する
+- 条件付きアクセス（デバイスの準拠状態のチェック）で弾かれる場合は、専用プロファイル側の Edge 自体に職場アカウントでサインインしてもらう。
+  その手順をヘルプに書く
+- パスワードなどの認証情報を、アプリが扱ったり保存したりすることは一切しない
+
+### 5.4 WebView2 方式（任意）
+
+**結論: 同梱すれば使える。** NuGet パッケージ `Microsoft.Web.WebView2` のアセンブリ
+（`Microsoft.Web.WebView2.Core.dll`、`Microsoft.Web.WebView2.WinForms.dll`、`WebView2Loader.dll`）は
+再配布が認められており、配布する zip に入れれば利用者側でのインストール作業は要らない。
+ランタイムは Windows 11 に標準で入っている。
+
+| 観点 | CDP 方式 | WebView2 方式 |
+|---|---|---|
+| 外部依存 | なし | Microsoft の NuGet パッケージを 1 つ（ライセンス表記を同梱する） |
+| `RemoteDebuggingAllowed` ポリシー | 影響を受ける | 影響を受けない（`ExecuteScriptAsync`、`CallDevToolsProtocolMethodAsync` で直接操作できる） |
+| ログイン | Edge の専用プロファイルで行う | WebView2 のデータフォルダで行う。`AllowSingleSignOnUsingOSPrimaryAccount` で Windows の職場アカウントによる SSO が効く可能性がある |
+| 画面 | Edge が別ウィンドウで開く | アプリ内に表示できる |
+| ブラウザ拡張・Edge の機能 | 使える | 使えない |
+
+- 方針: **Phase 0 は CDP 方式で検証する。WebView2 方式は Phase 4 で別のプロジェクトとして追加する**
+  （`Cow.Browser.WebView2`）。外部依存を持つのはこのプロジェクトだけにする
+- 両方を実装したら、どちらを使うかを設定で選べるようにする（`browser.driver: "cdp" | "webview2"`）
+- 未決事項: 利用環境では WebView2 方式を既定にしたほうがよいかもしれない（§12）
+
+### 5.5 サイト定義ファイル（設定ファイル化）
+
+Copilot の画面構成は予告なく変わる。そのため、画面に依存する部分はすべて
+`sites/*.json` に出し、アプリを再ビルドしなくても直せるようにする。
+
+```jsonc
+// sites/m365-copilot.json（例。セレクタは Phase 0 で実際の画面を見て決める）
+{
+  "id": "m365-copilot",
+  "displayName": "Microsoft 365 Copilot Chat",
+  "startUrl": "https://m365.cloud.microsoft/chat",
+  "selectors": {
+    "input":         "[contenteditable='true'][role='textbox'], textarea",
+    "sendButton":    "button[aria-label*='送信'], button[aria-label*='Send']",
+    "stopButton":    "button[aria-label*='停止'], button[aria-label*='Stop']",
+    "responseItem":  "[data-testid='message'][data-author='bot']",
+    "codeBlock":     "pre code",
+    "newChatButton": "button[aria-label*='新しいチャット'], button[aria-label*='New chat']"
+  },
+  "loggedInCheck": "input",          // selectors のキー。この要素があればログイン済みとみなす
+  "completion": {
+    "mode": "stopButtonGone+stable", // 停止ボタンが消え、かつ本文が変化しなくなったら完了
+    "stableMillis": 2000,
+    "timeoutSeconds": 300
+  },
+  "limits": { "maxPromptChars": 12000 },
+  "submit": "enter"                  // "enter" | "click"
+}
+```
+
+- 1 つの項目に複数のセレクタを書いたときは、先頭から順に試す（多言語の UI や画面の変更に対応するため）
+- 応答の取得など複雑な処理は、`sites/<id>/*.js` に JS として置くこともできる（省略した場合は組み込みのスクリプトを使う）
+- 「セレクタの診断」機能を設ける。各セレクタに一致した件数を表示し、どの部分が壊れたかを人が判断できるようにする
+
+---
+
+## 6. Copilot とのやり取りの取り決め
+
+Copilot の Web 版にはシステムプロンプトを設定する機能がない。
+そのため、**会話の最初に送る指示文**（`templates/session-start.md`）で応答の形式を指定する。
+
+### 6.1 ファイル提案の形式
+
+````markdown
+FILE: src/Foo.cs
+```csharp
+// ファイル全体の内容
+```
+
+DELETE: src/Old.cs
+````
+
+- `FILE:` の行のすぐ後に続くコードブロックを、**ファイル全体**の内容とみなす。差分やパッチは受け付けない（LLM が書く差分は崩れやすいため）
+- `DELETE:` で削除を提案できる。削除は適用画面で個別にチェックしたものだけ実行する
+- それ以外の文章は説明として会話欄に表示する
+- 表記ゆれを受け付ける（Phase 1 で実装）: 行頭の飾り（`**`、`#`、`-`、絵文字）、パスのバッククォート・引用符、
+  全角コロン、`./` や `\`、末尾の注記「（新規）」「(new)」。`FILE:` がコードブロックの 1 行目のコメント
+  （`// FILE: x` など）に入ってしまった場合も救済する。ファイル名のないコードブロックは警告して無視する
+
+### 6.2 応答の取り出し方
+
+Copilot の画面に表示される時点で、Markdown は HTML に変換されている。そのため、次の 2 つの方法を用意する。
+
+1. **DOM から取り出す（既定）**: 応答の要素の中を順にたどり、`FILE:` のテキストと、その後の
+   `pre code` の `textContent` を組にして JSON で返す。コードは `textContent` から取るので、元のテキストのまま取れる
+2. **コピーボタンを使う（予備）**: 応答のコピーボタンを押し、クリップボードから元の Markdown を受け取る
+
+どちらも、取り出した結果を `ResponseParser` に渡して検証する。パスが不正なもの、コードブロックがないもの、
+同じパスが重複しているものは警告として表示する。
+
+### 6.3 文字数制限への対応
+
+- 送信するテキストが `limits.maxPromptChars` を超える場合は、分割して送る。
+  「パート 1/3 です。すべて受け取るまで『OK』とだけ返してください」という文を付ける
+- 添付するファイルは、合計の文字数を入力欄の近くに表示し、送る前に人が調整できるようにする
+
+### 6.4 会話の流れの例
+
+1. 新しい会話を開始 → `session-start.md` を送る → Copilot が「了解」と返す
+2. 人が仕様を入力し、必要なファイルにチェックを付ける → `PromptBuilder` が送信テキストを作って送る
+3. 応答を取得 → ファイル提案カードを表示 → 人が差分を確認し、適用・やり直し・破棄のどれかを選ぶ
+4. （Phase 3）ビルドを実行 → エラーがあれば「このエラーを直して」とエラー内容を付けて送るかを人に確認する
+
+---
+
+## 7. エージェントの状態遷移
+
+```
+Idle ──送信──▶ Sending ──▶ Waiting ──完了──▶ Parsing ──▶ Reviewing ──適用──▶ Applying ──▶ Idle
+  ▲                           │                    │              │
+  │                           ├─タイムアウト/中断──▶ Error          └─やり直しを依頼──▶ Sending
+  └──────────────── NeedLogin ◀─ログインしていない─┘
+```
+
+- どの状態からでも「中断」できる（`CancellationToken`）
+- UI スレッドを止めない。処理はすべて `async` で行い、状態の変化をイベントで UI に伝える
+
+---
+
+## 8. ファイル操作と安全策
+
+| 項目 | 内容 |
+|---|---|
+| 書き込める範囲 | 作業フォルダの中だけ。パスを正規化したうえで、作業フォルダの外を指していないかを確認する（絶対パス、`..`、別ドライブ、UNC パス、代替データストリーム `:` は拒否） |
+| 承認 | すべての書き込みと削除は、人が適用画面で承認してから行う |
+| バックアップ | 上書きや削除の前に `<作業フォルダ>/.cow/backup/<日時>/` へ元のファイルをコピーする。「直前の適用を元に戻す」機能を付ける |
+| 除外 | `.git/`、`bin/`、`obj/`、`.cow/` のほか、設定で指定したパターンは、書き込みも添付もしない |
+| 文字コード・改行 | 既存のファイルは元の文字コード（BOM の有無）と改行コードを保つ。新規ファイルは設定に従う（既定は UTF-8（BOM なし）、CRLF） |
+| コマンド実行（Phase 3） | 設定の許可リストにあるコマンドだけ実行する（例: `dotnet build`）。実行するたびに人の確認を取る |
+| 機密情報 | 添付するファイルは人が選ぶ。送信前の確認画面で、送るテキスト全体を見られるようにする |
+| デバッグポート | CDP のポートは 127.0.0.1 でしか待ち受けないが、同じ PC の他のプロセスからは接続できる（＝ログイン済みの専用 Edge を操作できる）。README に明記し、使わないときは専用 Edge を閉じるよう案内する。WebView2 方式にはこの問題がない |
+
+---
+
+## 9. 設定
+
+アプリは「ポータブル」として配布する前提で、設定ファイルは exe と同じフォルダに置く。
+ユーザー個別の設定（最後に使った作業フォルダなど）は `%LOCALAPPDATA%\cow1\` に保存する。
+
+```jsonc
+// settings.json
+{
+  "browser": {
+    "driver": "cdp",                               // "cdp" | "webview2"
+    "edgePath": "",                                // 空なら自動で探す
+    "userDataDir": "%LOCALAPPDATA%\\cow1\\edge-profile",
+    "debugPort": 9333
+  },
+  "site": "m365-copilot",                          // sites/<id>.json
+  "workspace": {
+    "exclude": [".git/", "bin/", "obj/", ".cow/", "*.exe", "*.dll"],
+    "newFileEncoding": "utf-8",
+    "newFileLineEnding": "crlf"
+  },
+  "commands": {                                    // Phase 3
+    "allowed": ["dotnet build", "dotnet test"]
+  },
+  "log": { "dir": "%LOCALAPPDATA%\\cow1\\logs", "keepDays": 14 }
+}
+```
+
+- 読み書きには `System.Text.Json` を使う。コメントと末尾のカンマを許容する設定にする
+- 会話の履歴は `<作業フォルダ>/.cow/sessions/<日時>.json` に保存し、後から読み返せるようにする
+
+---
+
+## 10. 配布
+
+- 形式: zip（インストーラーなし）。展開すればすぐ使える
+- ビルド: `publish.ps1` が `dist/` に次の 2 種類の zip を作る（バージョンは `Cow.App.csproj` の `<Version>`）
+  - `cow1-<版>-win-x64-standalone.zip`: **自己完結型**。.NET ランタイムがない PC でも動く（約 42 MB）
+  - `cow1-<版>-win-x64-dotnet10.zip`: .NET 10 Desktop Runtime がインストール済みの PC 用（約 0.2 MB）
+- exe は**単一ファイル**（`PublishSingleFile`）。設定ファイル類は exe の隣に置き、再ビルドなしで編集できる。
+  WebView2 を同梱する場合（Phase 4）は、ネイティブ DLL との相性を確認して見直す
+- 同梱するもの（現状）: `cow1.exe`、`settings.json`、`sites/m365-copilot.json`、`templates/`、`LICENSE.txt`（MIT）。
+  模擬ページ（`sites/mock*`）は開発用なので含めない
+- 今後追加するもの: 利用者向けの `README`、`THIRD-PARTY-NOTICES.txt`（WebView2 を同梱する場合のみ）
+- バージョン情報画面（Help → About COW1...）: 名称、バージョン、作者（ytaiga444-gif）、
+  「Built with Claude Code (Anthropic)」、著作権表記、MIT License、Microsoft とは無関係である旨を英語で表示し、
+  `LICENSE.txt` をメモ帳で開ける
+- 免責: MIT License の「AS IS」条項に加え、README に次のことを明記する
+  - 利用する前に、所属組織の利用規程（AI の利用規程、ブラウザの自動操作の可否）を確認すること
+  - Microsoft とは無関係の非公式ツールであること
+
+### 10.1 商標
+
+`Copilot` は Microsoft の商標。当初は製品名に使わない方針だったが、2026-12-19 に
+`COW1 (Copilot Wrapper 1)` という表記を使うことにした。その代わり、バージョン情報画面と README に次の注記を入れる。
+
+> Not affiliated with or endorsed by Microsoft. "Copilot" is a trademark of Microsoft Corporation.
+
+説明文で「Microsoft Copilot の Web 版で動作する」と書くのは問題ない。
+
+---
+
+## 11. テスト
+
+- `Cow.Core` の `ResponseParser`、パスの検証、差分、プロンプトの分割は、ブラウザを使わないユニットテストの対象にする
+- テストの仕組み: 開発時だけ MSTest（Microsoft 製）を使う。配布物には含まれない。
+  外部依存を完全にゼロにしたい場合は、小さな自前のテストランナー（コンソールアプリ）でもよい → §12
+- ブラウザまわり: 模擬ページ（`sites/mock/mock-chat.html`）をヘッドレスの Edge で開き、CDP 経由で
+  送信・応答の取得・コードブロックの取り出しを確認する（実際の Copilot には接続しない）。
+  模擬ページはクエリで、入力欄の作り直し・Enter 無効・Copilot 風のコードエディタなどを再現できる
+- 現状: MSTest で 74 件（2026-12-19 時点、すべて合格）
+
+---
+
+## 12. 未決事項
+
+| # | 内容 | 決める時期 | 状況 |
+|---|---|---|---|
+| 1 | 正式な製品名 | 初期リリース時 | 仮に `COW1 (Copilot Wrapper 1)` を使用中（§10.1） |
+| 2 | 利用環境での既定のブラウザ操作方式（CDP / WebView2） | Phase 4 の後 | 未決 |
+| 3 | テストの仕組み（MSTest / 自前） | Phase 1 の開始時 | ✔ MSTest に決定 |
+| 4 | 対象サイトのセレクタと完了判定 | Phase 0 | ✔ `sites/m365-copilot.json` に決定（実機確認済み） |
+| 5 | Copilot に一度に送れる文字数の実測値 | Phase 0 | 未実測。暫定で `maxPromptChars` = 12000 |
+| 6 | 単一ファイル化するかどうか | Phase 4 | ✔ CDP 版は単一ファイルにした。WebView2 版は Phase 4 で再確認 |
+
+---
+
+## 13. 開発の段階
+
+| Phase | 内容 | 完了条件 |
+|---|---|---|
+| 0 ✔ | 試作: CDP クライアント、Edge の起動と接続、Copilot へのテキスト送信、応答の取得 | 最小限の画面から「こんにちは」を送り、応答の本文を取得して表示できる（2026-12-18 実機確認済み） |
+| 1 ✔ | ファイル提案の取り決め、`ResponseParser`、`Workspace`、適用画面（差分・バックアップ） | 仕様を送ると、複数のファイルが作られ、元に戻すこともできる（実機確認済み。Copilot のコードエディタ形式のコードブロックにも対応） |
+| 2 △ | 対話の画面を仕上げる（ファイルツリー、添付、会話の履歴、設定画面、セレクタの診断） | 日常的に使える（済: ファイルツリー、添付、ダブルクリックでメモ帳表示、セレクタの診断・画面調査。未: 会話の履歴、設定画面、長いプロンプトの分割） |
+| 3 | 許可したコマンドの実行と、エラーを Copilot に返す流れ | 「ビルドが失敗したら直してもらう」を 1 ボタンで回せる |
+| 4 | WebView2 方式（任意） | 設定で方式を切り替えられる |
+| 5 △ | 配布の準備（README、ライセンス、zip の作成） | 初期リリース（済: `LICENSE.txt`（MIT）、バージョン情報画面、`publish.ps1` による 2 種類の zip。未: 利用者向け README、GitHub での公開） |
+
+✔ = 完了、△ = 一部完了（2026-12-19 時点）
