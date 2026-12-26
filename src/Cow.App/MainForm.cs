@@ -83,6 +83,8 @@ public sealed class MainForm : Form
         _log = new FileLogger(AppSettings.Expand(_settings.Log.Dir));
         _log.Written += OnLogWritten;
         _state = UserState.Load(UserState.DefaultPath);
+        try { DownloadFolder.CleanUp(DownloadRoot, TimeSpan.FromHours(1)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { _log.Warn("一時フォルダを掃除できません: " + ex.Message); }
         var templateErrors = new List<string>();
         var templates = PromptTemplate.LoadAll(Path.Combine(baseDir, "templates"), templateErrors);
 
@@ -141,6 +143,7 @@ public sealed class MainForm : Form
         miAttachSurvey.Visible = miZipSurvey.Visible = false;
         _btnTools.DropDownOpening += (_, _) => miAttachSurvey.Visible = miZipSurvey.Visible = ModifierKeys.HasFlag(Keys.Shift);
         _btnTools.DropDownItems.Add("最後の応答を再解析", null, async (_, _) => await RunAsync("再解析", ReparseLastAsync));
+        _btnTools.DropDownItems.Add("zip ファイルから提案を読み込む…", null, (_, _) => OpenZip());
 
         var tool = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(4, 2, 4, 2) };
         tool.Items.AddRange([
@@ -447,17 +450,66 @@ public sealed class MainForm : Form
             if (withRules) _chkRules.Checked = false;
             _lastResponse = resp;
             AppendMessage($"Copilot（{resp.Elapsed.TotalSeconds:F1} 秒）", Color.SeaGreen, resp.Text);
-            HandleProposals(ResponseParser.Parse(resp.Segments));
+            HandleProposals(await AddZipAsync(ResponseParser.Parse(resp.Segments), ct));
         });
     }
 
     private ChatResponse? _lastResponse;
 
-    private Task ReparseLastAsync(CancellationToken ct)
+    private async Task ReparseLastAsync(CancellationToken ct)
     {
-        if (_lastResponse is null) { AppendSystem("まだ応答がありません。"); return Task.CompletedTask; }
-        HandleProposals(ResponseParser.Parse(_lastResponse.Segments));
-        return Task.CompletedTask;
+        if (_lastResponse is null) { AppendSystem("まだ応答がありません。"); return; }
+        var parsed = ResponseParser.Parse(_lastResponse.Segments);
+        HandleProposals(_session is not null && _driver?.IsConnected == true ? await AddZipAsync(parsed, ct) : parsed);
+    }
+
+    // ================= zip =================
+
+    private static string DownloadRoot => AppSettings.Expand(@"%LOCALAPPDATA%\cow1\downloads");
+
+    /// <summary>最後の応答に zip のリンクがあれば受け取り、本文の提案と合わせる。失敗したら理由を示し、本文の提案だけを返す。</summary>
+    private async Task<ParseResult> AddZipAsync(ParseResult parsed, CancellationToken ct)
+    {
+        try
+        {
+            int links = await _session!.FindZipLinksAsync(ct);
+            if (links == 0) return parsed;
+            if (links > 1) AppendSystem($"⚠ zip のリンクが {links} 個あります。最後のものを受け取ります。", Color.DarkOrange);
+
+            SetStatus("zip を受け取っています…");
+            using var temp = DownloadFolder.Create(DownloadRoot);
+            var f = await _session.DownloadZipAsync(temp.FullPath, ct);
+            var zip = ReadZip(f.Path, f.SuggestedName);
+            SetStatus("zip を受け取りました");
+            return ZipProposalReader.Merge(parsed, zip);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.Error("zip の受け取りに失敗: " + ex);
+            SetStatus("zip を受け取れませんでした");
+            AppendSystem($"⚠ zip を受け取れませんでした: {ex.Message}\n"
+                + "［診断］→［最後の応答を再解析］でもう一度試すか、ブラウザで zip をダウンロードして、［診断］→［zip ファイルから提案を読み込む…］で選んでください。", Color.Firebrick);
+            return parsed;
+        }
+    }
+
+    private ParseResult ReadZip(string path, string name)
+    {
+        using var s = File.OpenRead(path);
+        var zip = ZipProposalReader.Read(s, name, _settings.Workspace.MaxFileBytes);
+        AppendSystem($"zip を読み込みました: {name}（{zip.Files.Count} 件）");
+        return zip;
+    }
+
+    private void OpenZip()
+    {
+        using var dlg = new OpenFileDialog { Title = "Copilot からダウンロードした zip を選んでください", Filter = "zip ファイル|*.zip" };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        try { HandleProposals(ReadZip(dlg.FileName, Path.GetFileName(dlg.FileName))); }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            AppendSystem($"⚠ zip を読み込めません: {ex.Message}", Color.Firebrick);
+        }
     }
 
     // ================= ファイル提案 =================
@@ -504,6 +556,8 @@ public sealed class MainForm : Form
         string Count(ChangeKind k) => plan.Count(c => c.Kind == k).ToString();
         AppendSystem($"ファイル提案 {plan.Count} 件（新規 {Count(ChangeKind.Create)}・更新 {Count(ChangeKind.Modify)}・削除 {Count(ChangeKind.Delete)}・"
                    + $"変更なし {Count(ChangeKind.Unchanged)}・不可 {Count(ChangeKind.Invalid)}）。差分を確認して［適用］してください。", Color.DarkSlateBlue);
+        int caution = plan.Count(c => c.CanApply && c.Warning is not null);
+        if (caution > 0) AppendSystem($"⚠ 注意が必要な提案が {caution} 件あり、チェックを外してあります。一覧の「備考」を確認し、問題なければチェックを付けてください。", Color.DarkOrange);
         UpdateUi();
     }
 
@@ -773,8 +827,7 @@ public sealed class MainForm : Form
     {
         await EnsureConnectedAsync(ct);
         SetStatus("zip 受け取りの調査: リンクを調べて受け取っています…");
-        string temp = AppSettings.Expand(@"%LOCALAPPDATA%\cow1\downloads");
-        string result = await DownloadSurvey.RunAsync(_driver!, CurrentSite!, temp, TimeSpan.FromSeconds(30), ct);
+        string result = await DownloadSurvey.RunAsync(_driver!, CurrentSite!, DownloadRoot, TimeSpan.FromSeconds(30), ct);
         AppendCode("zip 受け取りの調査", result);
         _log.Info("zip 受け取りの調査:\n" + result);
         SetStatus("zip 受け取りの調査が終わりました");

@@ -72,7 +72,10 @@ public static class SelectorKeys
     /// <summary>（任意）コードブロックの近くにある「コピー」ボタン。押して全文を受け取る。</summary>
     public const string CodeCopyButton = "codeCopyButton";
 
-    public static readonly string[] All = [Input, SendButton, StopButton, ResponseItem, CodeBlock, CodeLine, CodeCopyButton, NewChatButton, Loading];
+    /// <summary>（任意）応答の中にある、zip をダウンロードするリンク。</summary>
+    public const string DownloadLink = "downloadLink";
+
+    public static readonly string[] All = [Input, SendButton, StopButton, ResponseItem, CodeBlock, CodeLine, CodeCopyButton, DownloadLink, NewChatButton, Loading];
 }
 
 public sealed class ReadySettings

@@ -8,10 +8,15 @@ public sealed record ParsedFile(string Path, string Content, string Language)
 {
     /// <summary>コードの一部しか取得できていない可能性がある（画面に表示された行だけから取った）。</summary>
     public bool MaybeIncomplete { get; init; }
+
+    public bool FromZip { get; init; }
 }
 
 public sealed record ParseResult(IReadOnlyList<ParsedFile> Files, IReadOnlyList<string> Deletes, IReadOnlyList<string> Warnings)
 {
+    /// <summary>zip を受け取った場合の、その名前。</summary>
+    public string? ZipName { get; init; }
+
     public bool IsEmpty => Files.Count == 0 && Deletes.Count == 0;
 }
 

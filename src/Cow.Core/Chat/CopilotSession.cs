@@ -226,6 +226,45 @@ public sealed class CopilotSession(IBrowserDriver driver, SiteDefinition site, F
         return resp;
     }
 
+    private const string DownloadMark = "data-cow-zip";
+
+    /// <summary>
+    /// 最後の応答にある zip のリンクを探し、目印を付ける。戻り値は見つかった数（複数なら最後のものに付ける）。
+    /// 本文に .zip とあるのにリンクがまだなければ、少しだけ待つ。
+    /// </summary>
+    public async Task<int> FindZipLinksAsync(CancellationToken ct)
+    {
+        if (site.Get(SelectorKeys.DownloadLink).Length == 0) return 0;
+        var sw = Stopwatch.StartNew();
+        while (true)
+        {
+            var r = await Eval($$"""
+                document.querySelectorAll('[{{DownloadMark}}]').forEach(e => e.removeAttribute('{{DownloadMark}}'));
+                const items = __qa({{Sel(SelectorKeys.ResponseItem)}});
+                const last = items[items.length - 1];
+                if (!last) return { count: 0, wait: false };
+                let links = [];
+                for (const s of {{Sel(SelectorKeys.DownloadLink)}}) {
+                  try { links = [...last.querySelectorAll(s)].filter(__vis); } catch (e) {}
+                  if (links.length) break;
+                }
+                if (links.length) links[links.length - 1].setAttribute('{{DownloadMark}}', '1');
+                return { count: links.length, wait: /\.zip/i.test(last.innerText) };
+                """, ct).ConfigureAwait(false);
+            int count = r.GetProperty("count").GetInt32();
+            if (count > 0 || !r.GetProperty("wait").GetBoolean() || sw.Elapsed > TimeSpan.FromSeconds(3)) return count;
+            await Task.Delay(300, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary><see cref="FindZipLinksAsync"/> で見つけたリンクをクリックし、directory に受け取る。</summary>
+    public async Task<DownloadedFile> DownloadZipAsync(string directory, CancellationToken ct)
+    {
+        var f = await driver.DownloadAsync($"[{DownloadMark}]", directory, TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2), ct).ConfigureAwait(false);
+        log?.Info($"zip を受け取りました: {f.SuggestedName}（{f.Elapsed.TotalSeconds:F1} 秒）");
+        return f;
+    }
+
     /// <summary>
     /// 入力欄の安定を待ってから入力し、同じ入力欄にテキストが入ったことを確認する。
     /// 成功なら入力欄の Mark、失敗（作り直された・反映されない）なら null。

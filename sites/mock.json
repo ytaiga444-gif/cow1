@@ -11,6 +11,7 @@
     "codeBlock":     ["div[role='textbox'][aria-readonly='true'][aria-multiline='true']", "pre code"],
     "codeLine":      ["[data-line-index]"],
     "codeCopyButton": ["button[aria-label*='コピー']"],
+    "downloadLink":  ["a[download$='.zip' i]"],
     "newChatButton": []
   },
   "submit": "enter",

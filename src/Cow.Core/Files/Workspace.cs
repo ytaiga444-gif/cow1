@@ -144,14 +144,42 @@ public sealed class Workspace
     public List<PlannedChange> Plan(ParseResult parsed)
     {
         var list = new List<PlannedChange>();
+        string? wrapper = SuspectedWrapper(parsed);
         foreach (var f in parsed.Files)
         {
             var c = PlanWrite(f.Path, f.Content);
             if (f.MaybeIncomplete && c.CanApply) c.Warning = "一部が欠けている可能性（画面の行から取得）";
+            if (f.FromZip && wrapper is not null && c.CanApply) c.Warning = $"余分なフォルダ「{wrapper}」に入っている可能性（書き込む場所を確認）";
             list.Add(c);
         }
         foreach (var d in parsed.Deletes) list.Add(PlanDelete(d));
         return list;
+    }
+
+    /// <summary>
+    /// zip の中身全体が余分なフォルダ 1 つに包まれていそうなら、そのフォルダ名。
+    /// 本当に必要なフォルダかは判断できないため、呼び出し側は警告だけにとどめる。
+    /// </summary>
+    private string? SuspectedWrapper(ParseResult parsed)
+    {
+        var paths = parsed.Files.Where(f => f.FromZip).Select(f => f.Path).ToList();
+        if (paths.Count == 0 || !paths[0].Contains('/')) return null;
+        string top = paths[0][..paths[0].IndexOf('/')];
+        if (!paths.All(p => p.StartsWith(top + "/", StringComparison.OrdinalIgnoreCase))) return null;
+        // 不正なパスは PlanWrite が拒否するので、ここでは調べない
+        if (paths.Any(p => !TryResolve(p, out _, out _, out _)) || Directory.Exists(System.IO.Path.Combine(Root, top))) return null;
+
+        // 「hello.zip をダウンロード.zip」→「hello」
+        string zipName = parsed.ZipName ?? "";
+        int ext = zipName.IndexOf(".zip", StringComparison.OrdinalIgnoreCase);
+        if (ext >= 0) zipName = zipName[..ext];
+        if (top.Equals(zipName, StringComparison.OrdinalIgnoreCase) ||
+            top.Equals(System.IO.Path.GetFileName(Root), StringComparison.OrdinalIgnoreCase)) return top;
+
+        bool fitsWithoutTop = paths.Select(p => p[(top.Length + 1)..]).Any(p =>
+            TryResolve(p, out var full, out _, out _) &&
+            (File.Exists(full) || (p.Contains('/') && Directory.Exists(System.IO.Path.Combine(Root, p[..p.IndexOf('/')])))));
+        return fitsWithoutTop ? top : null;
     }
 
     public PlannedChange PlanWrite(string relative, string content)

@@ -132,6 +132,28 @@ public sealed class MockChatIntegrationTests
     }
 
     [TestMethod]
+    public async Task 応答のzipを受け取り_次の応答では新しい方だけを見る()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        for (int i = 0; i < 2; i++)
+        {
+            var resp = await _session!.SendAsync("zip でください", null, cts.Token);
+            Assert.AreEqual(1, await _session.FindZipLinksAsync(cts.Token));
+            using var dir = Cow.Core.Files.DownloadFolder.Create(Path.Combine(_profileDir!, "dl3"));
+            var f = await _session.DownloadZipAsync(dir.FullPath, cts.Token);
+            using var s = File.OpenRead(f.Path);
+            var r = Cow.Core.Proposals.ZipProposalReader.Merge(
+                Cow.Core.Proposals.ResponseParser.Parse(resp.Segments), Cow.Core.Proposals.ZipProposalReader.Read(s, f.SuggestedName, 100000));
+            CollectionAssert.AreEqual(new[] { "src/Hello.cs", "web/js/app.js" }, r.Files.Select(x => x.Path).ToArray());
+            StringAssert.Contains(r.Files[1].Content, "こんにちは");
+            CollectionAssert.AreEqual(new[] { "old/Unused.cs" }, r.Deletes.ToArray());
+        }
+        // 前の応答に zip があっても、最後の応答になければ受け取らない
+        await _session!.SendAsync("ふつうの依頼", null, cts.Token);
+        Assert.AreEqual(0, await _session.FindZipLinksAsync(cts.Token));
+    }
+
+    [TestMethod]
     public async Task ダウンロードが始まらなければ時間切れになる()
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));

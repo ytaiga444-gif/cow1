@@ -49,6 +49,11 @@
       "[role='button'][aria-label*='コピー']",
       "[role='button'][aria-label*='Copy']"
     ],
+    // （任意）応答の中の、zip をダウンロードするリンク。クリックして自動で受け取る
+    "downloadLink": [
+      "a[download$='.zip' i][href^='blob:']",
+      "a[download$='.zip' i]"
+    ],
     "newChatButton": [
       "button[aria-label='新しいチャット']",
       "button[aria-label='New chat']"
