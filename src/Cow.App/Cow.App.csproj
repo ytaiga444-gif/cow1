@@ -10,7 +10,7 @@
     <RootNamespace>Cow.App</RootNamespace>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <!-- バージョン情報画面はここの値を表示する -->
-    <Version>0.50</Version>
+    <Version>0.60</Version>
     <Product>COW1 (Copilot Wrapper 1)</Product>
     <Authors>ytaiga444-gif</Authors>
     <Copyright>Copyright (c) 2026 ytaiga444-gif</Copyright>

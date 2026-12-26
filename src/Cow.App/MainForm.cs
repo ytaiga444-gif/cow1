@@ -60,6 +60,7 @@ public sealed class MainForm : Form
     private readonly Button _btnDiff = new() { Text = "差分を表示", AutoSize = true };
     private readonly Button _btnApply = new() { Text = "チェックしたファイルを適用", AutoSize = true };
     private readonly Button _btnDiscard = new() { Text = "破棄", AutoSize = true };
+    private readonly CheckBox _chkSkipConfirm = new() { Text = "確認メッセージを省略", AutoSize = true }; // 作業フォルダごとに覚える
     private readonly SplitContainer _splitChatPlan = new() { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, Panel2Collapsed = true };
 
     private readonly TextBox _input = new()
@@ -222,8 +223,12 @@ public sealed class MainForm : Form
         planMenu.Items.Add("差分を表示", null, (_, _) => ShowSelectedDiff());
         planMenu.Opening += (_, e) => e.Cancel = _lvPlan.SelectedItems.Count == 0; // 右クリックした行は選択済み。行のないところでは出さない
         _lvPlan.ContextMenuStrip = planMenu;
-        var planButtons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = LogicalToDeviceUnits(38), Padding = new Padding(2) };
-        planButtons.Controls.AddRange([_btnDiff, _btnApply, _btnDiscard]);
+        var planButtons = new TableLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, ColumnCount = 3, RowCount = 2, Padding = new Padding(2) };
+        planButtons.Controls.Add(_btnDiff, 0, 0);
+        planButtons.Controls.Add(_btnApply, 1, 0);
+        planButtons.Controls.Add(_btnDiscard, 2, 0);
+        planButtons.Controls.Add(_chkSkipConfirm, 1, 1); // ［適用］の真下
+        planButtons.SetColumnSpan(_chkSkipConfirm, 2);
         var planHeader = new Label
         {
             Dock = DockStyle.Top, Height = LogicalToDeviceUnits(22), Padding = new Padding(4, 3, 0, 0), Font = new Font(Font, FontStyle.Bold),
@@ -339,6 +344,7 @@ public sealed class MainForm : Form
         };
         _btnDiff.Click += (_, _) => ShowSelectedDiff();
         _btnApply.Click += (_, _) => ApplyChecked();
+        _chkSkipConfirm.Click += (_, _) => SaveSkipConfirm(); // 人が切り替えたときだけ保存する
         _btnDiscard.Click += (_, _) =>
         {
             ClearPlan();
@@ -622,9 +628,12 @@ public sealed class MainForm : Form
         var selected = _lvPlan.CheckedItems.Cast<ListViewItem>().Select(i => (PlannedChange)i.Tag!).Where(c => c.CanApply).ToList();
         if (selected.Count == 0) { MessageBox.Show(this, "適用するファイルにチェックを付けてください。", Text); return; }
 
-        string list = string.Join("\n", selected.Take(15).Select(c => $"  {c.KindLabel}  {c.Path}")) + (selected.Count > 15 ? $"\n  …ほか {selected.Count - 15} 件" : "");
-        if (MessageBox.Show(this, $"{_workspace.Root}\nに次の {selected.Count} 件を書き込みます。\n\n{list}\n\n元のファイルは .cow/backup に退避され、［元に戻す］で戻せます。",
-                "適用の確認", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+        if (!_chkSkipConfirm.Checked)
+        {
+            string list = string.Join("\n", selected.Take(15).Select(c => $"  {c.KindLabel}  {c.Path}")) + (selected.Count > 15 ? $"\n  …ほか {selected.Count - 15} 件" : "");
+            if (MessageBox.Show(this, $"{_workspace.Root}\nに次の {selected.Count} 件を書き込みます。\n\n{list}\n\n元のファイルは .cow/backup に退避され、［元に戻す］で戻せます。",
+                    "適用の確認", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+        }
 
         try
         {
@@ -639,6 +648,16 @@ public sealed class MainForm : Form
             _log.Error("適用に失敗: " + ex);
             MessageBox.Show(this, ex.Message, "適用できませんでした", MessageBoxButtons.OK, MessageBoxIcon.Error);
             RefreshTree();
+        }
+    }
+
+    private void SaveSkipConfirm()
+    {
+        if (_workspace is null) return;
+        try { new FolderState { SkipApplyConfirm = _chkSkipConfirm.Checked }.Save(_workspace.Root); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            AppendSystem($"⚠ 「{_chkSkipConfirm.Text}」の設定を保存できません: {ex.Message}（この起動のあいだは有効です）", Color.DarkOrange);
         }
     }
 
@@ -696,6 +715,7 @@ public sealed class MainForm : Form
             return;
         }
         _recorder.Start(_workspace.Root);
+        _chkSkipConfirm.Checked = FolderState.Load(_workspace.Root).SkipApplyConfirm;
         _state.LastWorkspace = _workspace.Root;
         try { _state.Save(UserState.DefaultPath); } catch (IOException) { }
 
@@ -927,7 +947,7 @@ public sealed class MainForm : Form
         _cmbTemplate.Enabled = !busy && ready && _cmbTemplate.Items.Count > 0;
         _tree.Enabled = _input.Enabled = _chkRules.Enabled = ready;
         _input.PlaceholderText = ready ? "Copilot への依頼（Ctrl+Enter で送信）" : "先に［作業フォルダ…］を選んでください";
-        _btnApply.Enabled = _btnDiscard.Enabled = _btnDiff.Enabled = !busy && _plan.Count > 0;
+        _btnApply.Enabled = _btnDiscard.Enabled = _btnDiff.Enabled = _chkSkipConfirm.Enabled = !busy && _plan.Count > 0;
         _btnCancel.Enabled = busy;
         _conn.ForeColor = connected ? Color.SeaGreen : Color.Gray;
         _conn.ToolTipText = connected ? "Edge に接続中" : "未接続";
