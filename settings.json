@@ -7,6 +7,9 @@
     "debugPort": 9333
   },
   "site": "m365-copilot",                              // sites/<id>.json
+  // 1 回に送る文字数の上限。例: 20000。null ならサイト定義（sites/<id>.json の limits.maxPromptChars）の値を使う。
+  // 変更したらアプリを再起動する。上げても Copilot 側の上限は変わらない
+  "maxPromptChars": null,
   "workspace": {
     // "name/" = どの階層でもそのフォルダ、"*.ext" = ファイル名、"a/b/*" = 相対パス。.cow/ は常に除外
     "exclude": [ ".git/", ".vs/", "bin/", "obj/", "node_modules/", "*.exe", "*.dll", "*.pdb", "*.zip" ],

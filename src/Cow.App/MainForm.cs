@@ -87,6 +87,7 @@ public sealed class MainForm : Form
         var siteErrors = new List<string>();
         _sites = SiteLoader.LoadAll(Path.Combine(baseDir, "sites"), siteErrors);
         foreach (var e in siteErrors) _log.Error("サイト定義の読み込み失敗: " + e);
+        string? limitWarning = _settings.ApplyPromptLimit(_sites);
 
         Text = $"COW1 {AboutForm.GetVersion()} (PoC)";
         Width = 1280; Height = 860;
@@ -102,6 +103,7 @@ public sealed class MainForm : Form
         _cmbSite.SelectedIndexChanged += async (_, _) => await ResetConnectionAsync();
 
         AppendSystem($"サイト定義: {_sites.Count} 件 / Edge プロファイル: {AppSettings.Expand(_settings.Browser.UserDataDir)} / ポート: {_settings.Browser.DebugPort}");
+        if (limitWarning is not null) AppendSystem("⚠ " + limitWarning, Color.DarkOrange);
         if (_prompt.Rules.Length == 0) AppendSystem("⚠ templates/session-start.md が見つかりません。回答ルールなしで送信します。", Color.DarkOrange);
 
         if (_state.LastWorkspace is { } last && Directory.Exists(last)) OpenWorkspace(last);

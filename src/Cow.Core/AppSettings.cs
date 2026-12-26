@@ -12,6 +12,9 @@ public sealed class AppSettings
     /// <summary>既定で選ぶサイト定義の id。</summary>
     public string Site { get; set; } = "m365-copilot";
 
+    /// <summary>1 回に送る文字数の上限。指定があればサイト定義の limits.maxPromptChars より優先する。null = サイト定義の値。</summary>
+    public int? MaxPromptChars { get; set; }
+
     public WorkspaceSettings Workspace { get; set; } = new();
 
     /// <summary>ファイルツリーでダブルクリックしたファイルを開くプログラム（引数にファイルの絶対パスを渡す）。</summary>
@@ -23,6 +26,15 @@ public sealed class AppSettings
     {
         if (!File.Exists(path)) return new AppSettings();
         return JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(path), SiteLoader.JsonOptions) ?? new AppSettings();
+    }
+
+    /// <summary>文字数の上限の指定をサイト定義に反映する。値が不正なら反映せず、警告文を返す。</summary>
+    public string? ApplyPromptLimit(IEnumerable<SiteDefinition> sites)
+    {
+        if (MaxPromptChars is not { } max) return null;
+        if (max <= 0) return $"settings.json の maxPromptChars（{max}）は 1 以上にしてください。サイト定義の値を使います。";
+        foreach (var s in sites) s.Limits.MaxPromptChars = max;
+        return null;
     }
 
     public static string Expand(string path) => Environment.ExpandEnvironmentVariables(path);
