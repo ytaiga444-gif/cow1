@@ -16,6 +16,7 @@ public sealed class MainForm : Form
     private readonly List<SiteDefinition> _sites;
     private readonly FileLogger _log;
     private readonly UserState _state;
+    private readonly SessionRecorder _recorder = new(); // 会話とログを作業フォルダの .cow/sessions に残す
     private PromptBuilder _prompt = new("", PromptBuilder.DefaultReminder); // 選んだテンプレートで作り直す
 
     private CdpBrowserDriver? _driver;
@@ -24,7 +25,6 @@ public sealed class MainForm : Form
 
     private Workspace? _workspace;
     private readonly Dictionary<string, long> _attachments = new(StringComparer.OrdinalIgnoreCase); // 相対パス → バイト数（文字数の概算用。中身は送信の直前に読む）
-    private ParseResult? _pendingParse;          // 作業フォルダ未選択のときに受け取った提案
     private List<PlannedChange> _plan = [];
     private bool _treeUpdating;
     private List<string>? _treeFiles;            // ツリーに表示中の一覧（null = 次の更新で必ず作り直す）
@@ -82,6 +82,7 @@ public sealed class MainForm : Form
         _settings = AppSettings.Load(Path.Combine(baseDir, "settings.json"));
         _log = new FileLogger(AppSettings.Expand(_settings.Log.Dir));
         _log.Written += OnLogWritten;
+        _recorder.Failed += OnRecordFailed;
         _state = UserState.Load(UserState.DefaultPath);
         try { DownloadFolder.CleanUp(DownloadRoot, TimeSpan.FromHours(1)); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { _log.Warn("一時フォルダを掃除できません: " + ex.Message); }
@@ -94,8 +95,11 @@ public sealed class MainForm : Form
         string? limitWarning = _settings.ApplyPromptLimit(_sites);
 
         Text = $"COW1 {AboutForm.GetVersion()} (PoC)";
-        Width = 1280; Height = 860;
-        StartPosition = FormStartPosition.CenterScreen;
+        // Edge と左右に並べられる大きさにして、画面の左端に置く
+        var area = Screen.FromPoint(Cursor.Position).WorkingArea;
+        var size = LogicalToDeviceUnits(new Size(960, 700));
+        StartPosition = FormStartPosition.Manual;
+        Bounds = new Rectangle(area.Location, new Size(Math.Min(size.Width, area.Width), Math.Min(size.Height, area.Height)));
         Font = new Font("Yu Gothic UI", 9.5f);
 
         BuildLayout();
@@ -119,7 +123,11 @@ public sealed class MainForm : Form
         _cmbTemplate.SelectedIndexChanged += (_, _) => OnTemplateChanged();
 
         if (_state.LastWorkspace is { } last && Directory.Exists(last)) OpenWorkspace(last);
-        else AppendSystem("［作業フォルダ…］でファイルを書き込むフォルダを選んでください。");
+        if (_workspace is null)
+        {
+            AppendSystem("まず、左上の［作業フォルダ…］で、ファイルを読み書きするフォルダを選んでください。選ぶまで、ほかの操作はできません。", Color.DarkOrange);
+            SetStatus("［作業フォルダ…］を選んでください");
+        }
         UpdateUi();
         UpdateCount();
     }
@@ -147,8 +155,8 @@ public sealed class MainForm : Form
 
         var tool = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(4, 2, 4, 2) };
         tool.Items.AddRange([
-            new ToolStripLabel("サイト:"), _cmbSite, _btnConnect, _btnNewChat, _btnShowBrowser,
-            new ToolStripSeparator(), _btnWorkspace, _btnUndo,
+            _btnWorkspace, _btnUndo,
+            new ToolStripSeparator(), new ToolStripLabel("サイト:"), _cmbSite, _btnConnect, _btnNewChat, _btnShowBrowser,
             new ToolStripSeparator(), _btnTools, _btnCancel,
         ]);
 
@@ -162,10 +170,31 @@ public sealed class MainForm : Form
 
         // 左: 作業フォルダのツリー
         var treeMenu = new ContextMenuStrip();
+        var miOpen = new ToolStripMenuItem($"{ViewerName()}で開く");
+        miOpen.Click += (_, _) => { if (_tree.SelectedNode?.Tag is string rel) OpenInViewer(rel); };
+        treeMenu.Items.Add(miOpen);
         var miRefresh = new ToolStripMenuItem("最新の情報に更新") { ShortcutKeyDisplayString = "F5" }; // F5 は ProcessCmdKey で受ける
         miRefresh.Click += (_, _) => RequestRefresh(manual: true);
         treeMenu.Items.Add(miRefresh);
-        treeMenu.Opening += (_, _) => miRefresh.Enabled = _workspace is not null;
+        // ファイルの上では「開く」、それ以外（フォルダ・何もないところ）では「更新」だけを出す
+        TreeNode? pressed = null;
+        bool byMouse = false;
+        _tree.MouseDown += (_, e) =>
+        {
+            if (e.Button != MouseButtons.Right) return;
+            var hit = _tree.HitTest(e.Location);
+            pressed = hit.Location is TreeViewHitTestLocations.Label or TreeViewHitTestLocations.Image or TreeViewHitTestLocations.StateImage ? hit.Node : null;
+            byMouse = true;
+        };
+        treeMenu.Opening += (_, _) =>
+        {
+            var node = byMouse ? pressed : _tree.SelectedNode; // キーボードで開いたときは選択中のもの
+            byMouse = false;
+            if (node is not null) _tree.SelectedNode = node;
+            bool file = node?.Tag is string; // 表示前の Visible は設定どおりの値を返さないので、変数で持つ
+            miOpen.Visible = file;
+            miRefresh.Visible = !file;
+        };
         _tree.ContextMenuStrip = treeMenu;
         var left = new Panel { Dock = DockStyle.Fill };
         left.Controls.Add(_tree);
@@ -178,16 +207,27 @@ public sealed class MainForm : Form
         tabs.TabPages.Add(new TabPage("会話") { Controls = { _chat } });
         tabs.TabPages.Add(new TabPage("ログ") { Controls = { _logView } });
 
-        _lvPlan.Columns.Add("操作", 70);
-        _lvPlan.Columns.Add("パス", 360);
-        _lvPlan.Columns.Add("変更", 90);
-        _lvPlan.Columns.Add("備考", 360);
+        _lvPlan.Columns.Add("操作", LogicalToDeviceUnits(75));
+        _lvPlan.Columns.Add("パス", LogicalToDeviceUnits(280));
+        _lvPlan.Columns.Add("変更", LogicalToDeviceUnits(75));
+        _lvPlan.Columns.Add("備考", LogicalToDeviceUnits(200));
+        // 備考は残りの幅いっぱいに広げる
+        _lvPlan.ClientSizeChanged += (_, _) =>
+        {
+            int used = _lvPlan.Columns.Cast<ColumnHeader>().Take(3).Sum(c => c.Width);
+            int rest = Math.Max(LogicalToDeviceUnits(200), _lvPlan.ClientSize.Width - used);
+            if (_lvPlan.Columns[3].Width != rest) _lvPlan.Columns[3].Width = rest;
+        };
+        var planMenu = new ContextMenuStrip();
+        planMenu.Items.Add("差分を表示", null, (_, _) => ShowSelectedDiff());
+        planMenu.Opening += (_, e) => e.Cancel = _lvPlan.SelectedItems.Count == 0; // 右クリックした行は選択済み。行のないところでは出さない
+        _lvPlan.ContextMenuStrip = planMenu;
         var planButtons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = LogicalToDeviceUnits(38), Padding = new Padding(2) };
         planButtons.Controls.AddRange([_btnDiff, _btnApply, _btnDiscard]);
         var planHeader = new Label
         {
             Dock = DockStyle.Top, Height = LogicalToDeviceUnits(22), Padding = new Padding(4, 3, 0, 0), Font = new Font(Font, FontStyle.Bold),
-            Text = "ファイル提案（ダブルクリックで差分。チェックしたものだけ書き込みます）",
+            Text = "ファイル提案（右クリックで差分。チェックしたものだけ書き込みます）",
         };
         _splitChatPlan.Panel1.Controls.Add(tabs);
         _splitChatPlan.Panel2.Controls.Add(_lvPlan);
@@ -199,6 +239,7 @@ public sealed class MainForm : Form
         side.Controls.Add(_lblCount);
         side.Controls.Add(_chkRules);
         side.Controls.Add(_cmbTemplate);
+        _cmbTemplate.DropDownWidth = LogicalToDeviceUnits(260); // 欄より長い名前も、一覧では全部見えるようにする
         side.Controls.Add(_btnPreview);
         side.Controls.Add(_btnSend);
         var inputPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(4) };
@@ -228,7 +269,7 @@ public sealed class MainForm : Form
 
         Load += (_, _) =>
         {
-            main.SplitterDistance = LogicalToDeviceUnits(280);
+            main.SplitterDistance = LogicalToDeviceUnits(230);
             right.SplitterDistance = Math.Max(200, right.Height - LogicalToDeviceUnits(200));
             _splitChatPlan.SplitterDistance = Math.Max(150, _splitChatPlan.Height * 55 / 100);
             _input.Focus();
@@ -267,6 +308,7 @@ public sealed class MainForm : Form
         {
             await EnsureConnectedAsync(ct);
             await _session!.NewChatAsync(ct);
+            if (_workspace is not null) _recorder.Start(_workspace.Root);
             _chkRules.Checked = true;
             AppendSystem("新しい会話を開始しました。次の送信に回答ルールを付けます。");
         });
@@ -290,13 +332,11 @@ public sealed class MainForm : Form
 
         Activated += (_, _) => RequestRefresh(manual: false);
         _tree.AfterCheck += OnTreeAfterCheck;
-        _tree.NodeMouseDoubleClick += OnTreeNodeDoubleClick;
 
         _lvPlan.ItemCheck += (_, e) =>
         {
             if (_lvPlan.Items[e.Index].Tag is PlannedChange { CanApply: false }) e.NewValue = CheckState.Unchecked;
         };
-        _lvPlan.DoubleClick += (_, _) => ShowSelectedDiff();
         _btnDiff.Click += (_, _) => ShowSelectedDiff();
         _btnApply.Click += (_, _) => ApplyChecked();
         _btnDiscard.Click += (_, _) =>
@@ -409,7 +449,7 @@ public sealed class MainForm : Form
 
     private async Task SendAsync(bool preview)
     {
-        if (_cts is not null) return;
+        if (_cts is not null || _workspace is null) return;
         string request = _input.Text.Trim();
         if (request.Length == 0) { _input.Focus(); return; }
 
@@ -417,16 +457,19 @@ public sealed class MainForm : Form
         if (LoadAttachments() is not { } attachments) return;
         string prompt = _prompt.Build(_input.Text, attachments, _chkRules.Checked);
         int max = CurrentSite?.Limits.MaxPromptChars ?? int.MaxValue;
-        if (prompt.Length > max)
+        if (prompt.Length > max && !preview) // 確認画面では、その場で削れる
         {
-            MessageBox.Show(this, $"送信テキストが上限を超えています（{prompt.Length:N0} / {max:N0} 文字）。\n添付ファイルを減らしてください。（分割送信は未対応）",
+            MessageBox.Show(this, $"送信テキストが上限を超えています（{prompt.Length:N0} / {max:N0} 文字）。\n添付ファイルを減らすか、［送信内容を確認…］で内容を削ってください。",
                 "送信できません", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
+        bool edited = false;
         if (preview)
         {
-            using var f = new TextPreviewForm("送信内容の確認", prompt, "この内容で送信");
+            using var f = new TextPreviewForm("送信内容の確認", prompt, "この内容で送信", max);
             if (f.ShowDialog(this) != DialogResult.OK) return;
+            edited = f.Edited;
+            prompt = f.Result;
         }
 
         bool withRules = _chkRules.Checked;
@@ -434,7 +477,8 @@ public sealed class MainForm : Form
         {
             await EnsureConnectedAsync(ct);
             string shown = request + (attachments.Count > 0 ? $"\n［添付 {attachments.Count} 件: {string.Join(", ", attachments.Select(a => a.Path))}］" : "")
-                                   + (withRules ? "\n［回答ルール付き］" : "");
+                                   + (withRules ? "\n［回答ルール付き］" : "")
+                                   + (edited ? "\n［確認画面で編集して送信］" : "");
             AppendMessage("あなた", Color.SteelBlue, shown);
             _input.Clear();
 
@@ -449,7 +493,7 @@ public sealed class MainForm : Form
             var resp = await _session!.SendAsync(prompt, progress, ct);
             if (withRules) _chkRules.Checked = false;
             _lastResponse = resp;
-            AppendMessage($"Copilot（{resp.Elapsed.TotalSeconds:F1} 秒）", Color.SeaGreen, resp.Text);
+            AppendMessage($"Copilot（{resp.Elapsed.TotalSeconds:F1} 秒）", Color.SeaGreen, resp.Text, resp.Segments);
             HandleProposals(await AddZipAsync(ResponseParser.Parse(resp.Segments), ct));
         });
     }
@@ -519,12 +563,7 @@ public sealed class MainForm : Form
         foreach (var w in parsed.Warnings) AppendSystem("⚠ " + w, Color.DarkOrange);
         if (parsed.IsEmpty) return;
 
-        if (_workspace is null)
-        {
-            _pendingParse = parsed;
-            AppendSystem($"ファイル提案が {parsed.Files.Count + parsed.Deletes.Count} 件ありますが、作業フォルダが未選択です。［作業フォルダ…］で選ぶと一覧に表示します。", Color.DarkOrange);
-            return;
-        }
+        if (_workspace is null) return; // 作業フォルダを選ぶまでは操作できないので、ここには来ない
         ShowPlan(_workspace.Plan(parsed));
     }
 
@@ -646,6 +685,7 @@ public sealed class MainForm : Form
 
     private void OpenWorkspace(string path)
     {
+        bool first = _workspace is null;
         try
         {
             _workspace = new Workspace(path, _settings.Workspace);
@@ -655,6 +695,7 @@ public sealed class MainForm : Form
             AppendSystem($"⚠ 作業フォルダを開けません: {ex.Message}", Color.Firebrick);
             return;
         }
+        _recorder.Start(_workspace.Root);
         _state.LastWorkspace = _workspace.Root;
         try { _state.Save(UserState.DefaultPath); } catch (IOException) { }
 
@@ -664,13 +705,8 @@ public sealed class MainForm : Form
         _tree.Nodes.Clear(); // 前のフォルダの開閉状態を引き継がない
         ClearPlan();
         RefreshTree();
-        AppendSystem($"作業フォルダ: {_workspace.Root}");
-
-        if (_pendingParse is { } p)
-        {
-            _pendingParse = null;
-            ShowPlan(_workspace.Plan(p));
-        }
+        AppendSystem($"作業フォルダ: {_workspace.Root}\n会話とログは、この中の {Path.GetRelativePath(_workspace.Root, _recorder.CurrentDir!)} に保存します。");
+        if (first) SetStatus("未接続");
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -741,13 +777,10 @@ public sealed class MainForm : Form
         UpdateCount();
     }
 
-    /// <summary>ファイル名のダブルクリックで、設定のビューア（既定はメモ帳）で開く。チェックボックス上は対象外。</summary>
-    private void OnTreeNodeDoubleClick(object? sender, TreeNodeMouseClickEventArgs e)
+    /// <summary>設定のビューア（既定はメモ帳）で開く。</summary>
+    private void OpenInViewer(string rel)
     {
-        if (e.Button != MouseButtons.Left || e.Node?.Tag is not string rel || _workspace is null) return;
-        var hit = _tree.HitTest(e.Location);
-        if (hit.Location is TreeViewHitTestLocations.StateImage or TreeViewHitTestLocations.PlusMinus) return;
-
+        if (_workspace is null) return;
         if (!_workspace.TryResolve(rel, out var full, out _, out var err) || !File.Exists(full))
         {
             AppendSystem($"⚠ 開けません: {rel}（{err ?? "ファイルがありません"}）", Color.DarkOrange);
@@ -768,6 +801,13 @@ public sealed class MainForm : Form
 
     private string ViewerPath() =>
         AppSettings.Expand(string.IsNullOrWhiteSpace(_settings.Viewer) ? "notepad.exe" : _settings.Viewer);
+
+    /// <summary>メニューに出すビューアの名前。</summary>
+    private string ViewerName()
+    {
+        string name = Path.GetFileNameWithoutExtension(ViewerPath());
+        return name.Equals("notepad", StringComparison.OrdinalIgnoreCase) ? "メモ帳" : $" {name} ".TrimStart();
+    }
 
     private void UncheckFiles(IEnumerable<string> paths)
     {
@@ -879,11 +919,14 @@ public sealed class MainForm : Form
     {
         bool busy = _cts is not null;
         bool connected = _driver?.IsConnected == true;
-        foreach (var b in new ToolStripItem[] { _btnConnect, _btnNewChat, _btnShowBrowser, _btnTools, _cmbSite, _btnWorkspace })
-            b.Enabled = !busy;
-        _btnUndo.Enabled = !busy && _workspace is not null;
-        _btnSend.Enabled = _btnPreview.Enabled = !busy;
-        _cmbTemplate.Enabled = !busy && _cmbTemplate.Items.Count > 0;
+        bool ready = _workspace is not null; // 作業フォルダを選ぶまでは、［作業フォルダ…］と［Help］だけを使える
+        _btnWorkspace.Enabled = !busy;
+        foreach (var b in new ToolStripItem[] { _btnConnect, _btnNewChat, _btnShowBrowser, _btnTools, _cmbSite, _btnUndo })
+            b.Enabled = !busy && ready;
+        _btnSend.Enabled = _btnPreview.Enabled = !busy && ready;
+        _cmbTemplate.Enabled = !busy && ready && _cmbTemplate.Items.Count > 0;
+        _tree.Enabled = _input.Enabled = _chkRules.Enabled = ready;
+        _input.PlaceholderText = ready ? "Copilot への依頼（Ctrl+Enter で送信）" : "先に［作業フォルダ…］を選んでください";
         _btnApply.Enabled = _btnDiscard.Enabled = _btnDiff.Enabled = !busy && _plan.Count > 0;
         _btnCancel.Enabled = busy;
         _conn.ForeColor = connected ? Color.SeaGreen : Color.Gray;
@@ -908,17 +951,25 @@ public sealed class MainForm : Form
 
     private void SetStatus(string s) => _status.Text = s;
 
-    private void AppendSystem(string text, Color? color = null)
-        => Append(_chat, $"{DateTime.Now:HH:mm:ss}  {text}\n\n", color ?? Color.DimGray, _chat.Font);
+    // 会話欄に出したものは、同じ内容を _recorder にも残す
 
-    private void AppendMessage(string who, Color color, string body)
+    private void AppendSystem(string text, Color? color = null)
     {
+        Append(_chat, $"{DateTime.Now:HH:mm:ss}  {text}\n\n", color ?? Color.DimGray, _chat.Font);
+        _recorder.Notice(DateTime.Now, text);
+    }
+
+    private void AppendMessage(string who, Color color, string body, IReadOnlyList<ResponseSegment>? segments = null)
+    {
+        if (segments is { Count: > 0 }) _recorder.Message(DateTime.Now, who, segments);
+        else _recorder.Message(DateTime.Now, who, body);
         Append(_chat, $"{who}  {DateTime.Now:HH:mm:ss}\n", color, new Font(_chat.Font, FontStyle.Bold));
         Append(_chat, body.TrimEnd() + "\n\n", Color.Black, _chat.Font);
     }
 
     private void AppendCode(string title, string code)
     {
+        _recorder.Code(DateTime.Now, title, code);
         Append(_chat, title + "\n", Color.DarkSlateGray, new Font(_chat.Font, FontStyle.Bold));
         Append(_chat, code.TrimEnd('\n') + "\n", Color.Black, new Font("Consolas", 9.5f), Color.FromArgb(242, 242, 242));
         Append(_chat, "\n", Color.Black, _chat.Font);
@@ -935,10 +986,23 @@ public sealed class MainForm : Form
         box.ScrollToCaret();
     }
 
-    private void OnLogWritten(DateTime t, LogLevel level, string message)
+    private void OnRecordFailed(string reason)
     {
         if (IsDisposed) return;
-        if (InvokeRequired) { BeginInvoke(() => OnLogWritten(t, level, message)); return; }
+        if (InvokeRequired) { BeginInvoke(() => OnRecordFailed(reason)); return; }
+        AppendSystem($"⚠ 会話とログを作業フォルダに保存できません: {reason}（会話はこのまま続けられます）", Color.DarkOrange);
+    }
+
+    private void OnLogWritten(DateTime t, LogLevel level, string message)
+    {
+        _recorder.Log(t, level, message);
+        ShowLog(t, level, message);
+    }
+
+    private void ShowLog(DateTime t, LogLevel level, string message)
+    {
+        if (IsDisposed) return;
+        if (InvokeRequired) { BeginInvoke(() => ShowLog(t, level, message)); return; }
         var color = level switch { LogLevel.Error => Color.Firebrick, LogLevel.Warn => Color.DarkOrange, LogLevel.Debug => Color.Gray, _ => Color.Black };
         Append(_logView, $"{t:HH:mm:ss.fff} [{level}] {message}\n", color, new Font("Consolas", 9f));
     }

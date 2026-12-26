@@ -75,32 +75,3 @@ public sealed class DiffForm : Form
         box.ResumeLayout();
     }
 }
-
-/// <summary>送信内容の確認など、テキストを見せて OK / キャンセルを選ばせる。</summary>
-public sealed class TextPreviewForm : Form
-{
-    public TextPreviewForm(string title, string text, string okText)
-    {
-        Text = title;
-        Width = 900; Height = 700;
-        StartPosition = FormStartPosition.CenterParent;
-        Font = new Font("Yu Gothic UI", 9.5f);
-
-        var box = new TextBox
-        {
-            Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false,
-            Font = new Font("Consolas", 10f), Text = text.Replace("\r\n", "\n").Replace("\n", "\r\n"), BackColor = Color.White,
-        };
-        var ok = new Button { Text = okText, DialogResult = DialogResult.OK, AutoSize = true };
-        var cancel = new Button { Text = "キャンセル", DialogResult = DialogResult.Cancel, AutoSize = true };
-        var bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 40, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(6) };
-        bar.Controls.AddRange([cancel, ok]);
-        var info = new Label { Dock = DockStyle.Bottom, Height = 22, Padding = new Padding(6, 4, 0, 0), Text = $"{text.Length:N0} 文字" };
-
-        Controls.Add(box);
-        Controls.Add(info);
-        Controls.Add(bar);
-        AcceptButton = ok;
-        CancelButton = cancel;
-    }
-}

@@ -2,7 +2,7 @@ namespace Cow.App;
 
 /// <summary>
 /// チェックボックス付き ListView。標準ではダブルクリックでチェックが反転してしまうため、
-/// チェックボックス以外の場所でのダブルクリックは「行の選択 + DoubleClick イベント」だけにする。
+/// チェックボックス以外の場所でのダブルクリックは、行を選択するだけにする。
 /// チェックボックスの上でのダブルクリックは標準どおり（反転する）。
 /// </summary>
 public sealed class NoToggleListView : ListView
@@ -24,8 +24,6 @@ public sealed class NoToggleListView : ListView
                     hit.Item.Selected = true;
                 }
                 hit.Item.Focused = true;
-                OnDoubleClick(EventArgs.Empty);
-                OnMouseDoubleClick(new MouseEventArgs(MouseButtons.Left, 2, pt.X, pt.Y, 0));
                 return; // 標準処理（チェックの反転）をさせない
             }
         }

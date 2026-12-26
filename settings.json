@@ -18,7 +18,7 @@
     "maxFileBytes": 1048576,
     "maxTreeFiles": 5000
   },
-  "viewer": "notepad.exe",                             // ファイルツリーでダブルクリックしたファイルを開くプログラム
+  "viewer": "notepad.exe",                             // ファイルツリーの右クリックメニューで、ファイルを開くプログラム
   "log": {
     "dir": "%LOCALAPPDATA%\\cow1\\logs"
   }

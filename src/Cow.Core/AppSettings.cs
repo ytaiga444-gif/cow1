@@ -17,7 +17,7 @@ public sealed class AppSettings
 
     public WorkspaceSettings Workspace { get; set; } = new();
 
-    /// <summary>ファイルツリーでダブルクリックしたファイルを開くプログラム（引数にファイルの絶対パスを渡す）。</summary>
+    /// <summary>ファイルツリーの右クリックメニューから、ファイルを開くプログラム（引数にファイルの絶対パスを渡す）。</summary>
     public string Viewer { get; set; } = "notepad.exe";
 
     public LogSettings Log { get; set; } = new();
