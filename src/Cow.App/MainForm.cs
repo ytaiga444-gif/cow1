@@ -16,7 +16,7 @@ public sealed class MainForm : Form
     private readonly List<SiteDefinition> _sites;
     private readonly FileLogger _log;
     private readonly UserState _state;
-    private readonly PromptBuilder _prompt;
+    private PromptBuilder _prompt = new("", PromptBuilder.DefaultReminder); // 選んだテンプレートで作り直す
 
     private CdpBrowserDriver? _driver;
     private CopilotSession? _session;
@@ -70,6 +70,7 @@ public sealed class MainForm : Form
     private readonly Button _btnSend = new() { Text = "送信", Dock = DockStyle.Top, Height = 34 };
     private readonly Button _btnPreview = new() { Text = "送信内容を確認…", Dock = DockStyle.Top, Height = 28 };
     private readonly CheckBox _chkRules = new() { Text = "回答ルールを付ける", Dock = DockStyle.Top, Height = 24, Checked = true };
+    private readonly ComboBox _cmbTemplate = new() { Dock = DockStyle.Top, DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "回答ルールのテンプレート" };
     private readonly Label _lblCount = new() { Dock = DockStyle.Top, Height = 20, ForeColor = Color.DimGray };
 
     private readonly ToolStripStatusLabel _status = new("未接続") { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
@@ -82,7 +83,8 @@ public sealed class MainForm : Form
         _log = new FileLogger(AppSettings.Expand(_settings.Log.Dir));
         _log.Written += OnLogWritten;
         _state = UserState.Load(UserState.DefaultPath);
-        _prompt = PromptBuilder.FromTemplates(Path.Combine(baseDir, "templates"));
+        var templateErrors = new List<string>();
+        var templates = PromptTemplate.LoadAll(Path.Combine(baseDir, "templates"), templateErrors);
 
         var siteErrors = new List<string>();
         _sites = SiteLoader.LoadAll(Path.Combine(baseDir, "sites"), siteErrors);
@@ -104,7 +106,15 @@ public sealed class MainForm : Form
 
         AppendSystem($"サイト定義: {_sites.Count} 件 / Edge プロファイル: {AppSettings.Expand(_settings.Browser.UserDataDir)} / ポート: {_settings.Browser.DebugPort}");
         if (limitWarning is not null) AppendSystem("⚠ " + limitWarning, Color.DarkOrange);
-        if (_prompt.Rules.Length == 0) AppendSystem("⚠ templates/session-start.md が見つかりません。回答ルールなしで送信します。", Color.DarkOrange);
+        foreach (var e in templateErrors) AppendSystem("⚠ テンプレートを読み込めません: " + e, Color.DarkOrange);
+        if (templates.Count == 0) AppendSystem("⚠ templates フォルダに使えるテンプレートがありません。回答ルールなしで送信します。", Color.DarkOrange);
+        foreach (var t in templates) _cmbTemplate.Items.Add(t);
+        if (templates.Count > 0)
+        {
+            _cmbTemplate.SelectedIndex = Math.Max(0, templates.FindIndex(t => t.Id == _state.LastTemplate));
+            UseSelectedTemplate();
+        }
+        _cmbTemplate.SelectedIndexChanged += (_, _) => OnTemplateChanged();
 
         if (_state.LastWorkspace is { } last && Directory.Exists(last)) OpenWorkspace(last);
         else AppendSystem("［作業フォルダ…］でファイルを書き込むフォルダを選んでください。");
@@ -127,8 +137,9 @@ public sealed class MainForm : Form
         _btnTools.DropDownItems.Add("画面調査", null, async (_, _) => await RunAsync("画面調査", SurveyAsync));
         // 普段は使わないので隠しておき、Shift を押しながら［診断］を開いたときだけ出す
         var miAttachSurvey = _btnTools.DropDownItems.Add("画像添付の調査（60 秒）", null, async (_, _) => await RunAsync("画像添付の調査", SurveyAttachmentAsync));
-        miAttachSurvey.Visible = false;
-        _btnTools.DropDownOpening += (_, _) => miAttachSurvey.Visible = ModifierKeys.HasFlag(Keys.Shift);
+        var miZipSurvey = _btnTools.DropDownItems.Add("zip 受け取りの調査", null, async (_, _) => await RunAsync("zip 受け取りの調査", SurveyDownloadAsync));
+        miAttachSurvey.Visible = miZipSurvey.Visible = false;
+        _btnTools.DropDownOpening += (_, _) => miAttachSurvey.Visible = miZipSurvey.Visible = ModifierKeys.HasFlag(Keys.Shift);
         _btnTools.DropDownItems.Add("最後の応答を再解析", null, async (_, _) => await RunAsync("再解析", ReparseLastAsync));
 
         var tool = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(4, 2, 4, 2) };
@@ -184,6 +195,7 @@ public sealed class MainForm : Form
         var side = new Panel { Dock = DockStyle.Right, Width = LogicalToDeviceUnits(170), Padding = new Padding(4, 0, 0, 0) };
         side.Controls.Add(_lblCount);
         side.Controls.Add(_chkRules);
+        side.Controls.Add(_cmbTemplate);
         side.Controls.Add(_btnPreview);
         side.Controls.Add(_btnSend);
         var inputPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(4) };
@@ -344,6 +356,23 @@ public sealed class MainForm : Form
     }
 
     // ================= 送信 =================
+
+    private void UseSelectedTemplate()
+    {
+        if (_cmbTemplate.SelectedItem is PromptTemplate t) _prompt = new PromptBuilder(t.Rules, t.Reminder);
+    }
+
+    /// <summary>テンプレートを切り替える。会話の途中でも、次の送信に新しい回答ルールを付ける。</summary>
+    private void OnTemplateChanged()
+    {
+        if (_cmbTemplate.SelectedItem is not PromptTemplate t) return;
+        UseSelectedTemplate();
+        _chkRules.Checked = true;
+        _state.LastTemplate = t.Id;
+        try { _state.Save(UserState.DefaultPath); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { _log.Warn("状態を保存できません: " + ex.Message); }
+        AppendSystem($"回答ルールを「{t.Name}」に切り替えました。次の送信に回答ルールを付けます。");
+        UpdateCount();
+    }
 
     /// <summary>添付するファイルを読み込む。1 件でも読めなければ理由を表示して null（送信しない）。</summary>
     private IReadOnlyList<Attachment>? LoadAttachments()
@@ -740,6 +769,17 @@ public sealed class MainForm : Form
         SetStatus("画像添付の調査が終わりました");
     }
 
+    private async Task SurveyDownloadAsync(CancellationToken ct)
+    {
+        await EnsureConnectedAsync(ct);
+        SetStatus("zip 受け取りの調査: リンクを調べて受け取っています…");
+        string temp = AppSettings.Expand(@"%LOCALAPPDATA%\cow1\downloads");
+        string result = await DownloadSurvey.RunAsync(_driver!, CurrentSite!, temp, TimeSpan.FromSeconds(30), ct);
+        AppendCode("zip 受け取りの調査", result);
+        _log.Info("zip 受け取りの調査:\n" + result);
+        SetStatus("zip 受け取りの調査が終わりました");
+    }
+
     private async Task SurveyAsync(CancellationToken ct)
     {
         await EnsureDriverAsync(ct);
@@ -790,6 +830,7 @@ public sealed class MainForm : Form
             b.Enabled = !busy;
         _btnUndo.Enabled = !busy && _workspace is not null;
         _btnSend.Enabled = _btnPreview.Enabled = !busy;
+        _cmbTemplate.Enabled = !busy && _cmbTemplate.Items.Count > 0;
         _btnApply.Enabled = _btnDiscard.Enabled = _btnDiff.Enabled = !busy && _plan.Count > 0;
         _btnCancel.Enabled = busy;
         _conn.ForeColor = connected ? Color.SeaGreen : Color.Gray;

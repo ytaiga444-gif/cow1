@@ -90,6 +90,60 @@ public sealed class MockChatIntegrationTests
         Assert.DoesNotContain("R0lGOD", s);
     }
 
+    /// <summary>模擬ページの最後の応答として、リンクを 1 つ置く。</summary>
+    private static Task AddLinkAsync(string href, CancellationToken ct) => _driver!.EvaluateAsync($$"""
+        (() => {
+          const d = document.createElement("div"); d.className = "msg bot added"; d.dataset.testid = "bot-message";
+          const a = document.createElement("a"); a.textContent = "files.zip をダウンロード.zip"; a.href = "{{href}}"; a.download = "files.zip";
+          d.append(a); document.querySelector("#log").append(d); return true;
+        })()
+        """, ct);
+
+    private static string ZipDataUrl(params (string Name, string Text)[] files)
+    {
+        using var ms = new MemoryStream();
+        using (var zip = new System.IO.Compression.ZipArchive(ms, System.IO.Compression.ZipArchiveMode.Create, true))
+            foreach (var (name, text) in files)
+            {
+                using var w = new StreamWriter(zip.CreateEntry(name).Open());
+                w.Write(text);
+            }
+        return "data:application/zip;base64," + Convert.ToBase64String(ms.ToArray());
+    }
+
+    [TestMethod]
+    public async Task zipのリンクから受け取れる_終わると一時フォルダは空になる()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        string dir = Path.Combine(_profileDir!, "dl");
+        await AddLinkAsync(ZipDataUrl(("src/Hello.cs", "a"), ("web/js/app.js", "bc")), cts.Token);
+        try
+        {
+            for (int i = 0; i < 2; i++) // 続けて 2 回受け取れる
+            {
+                string s = await DownloadSurvey.RunAsync(_driver!, _session!.Site, dir, TimeSpan.FromSeconds(10), cts.Token);
+                StringAssert.Contains(s, "成功: files.zip");
+                StringAssert.Contains(s, "src/Hello.cs（1 バイト）");
+                StringAssert.Contains(s, "web/js/app.js（2 バイト）");
+            }
+            Assert.IsEmpty(Directory.GetFileSystemEntries(dir));
+        }
+        finally { await _driver!.EvaluateAsync("document.querySelectorAll('.added').forEach(e => e.remove())", CancellationToken.None); }
+    }
+
+    [TestMethod]
+    public async Task ダウンロードが始まらなければ時間切れになる()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await AddLinkAsync("javascript:void(0)", cts.Token);
+        try
+        {
+            string s = await DownloadSurvey.RunAsync(_driver!, _session!.Site, Path.Combine(_profileDir!, "dl2"), TimeSpan.FromSeconds(1), cts.Token);
+            StringAssert.Contains(s, "失敗: TimeoutException");
+        }
+        finally { await _driver!.EvaluateAsync("document.querySelectorAll('.added').forEach(e => e.remove())", CancellationToken.None); }
+    }
+
     [TestMethod]
     public async Task 複数行のテキストを送信できる_2回目は新しい応答を取る()
     {

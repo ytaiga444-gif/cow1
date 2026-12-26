@@ -6,23 +6,12 @@ public sealed record Attachment(string Path, string Text);
 
 /// <summary>
 /// Copilot に送るテキストを組み立てる。
-/// 会話の最初は回答ルール（templates/session-start.md）を付け、以降は短い念押しだけを付ける。
+/// 会話の最初は回答ルール（<see cref="PromptTemplate"/>）を付け、以降は短い念押しだけを付ける。
 /// </summary>
 public sealed class PromptBuilder(string rules, string reminder)
 {
     public const string DefaultReminder =
         "（回答ルール: 作成・変更するファイルは「FILE: 相対パス」の行の直後のコードブロックに全文を書く。省略・差分は禁止。削除は「DELETE: 相対パス」。）";
-
-    public static PromptBuilder FromTemplates(string templatesDir)
-    {
-        string path = Path.Combine(templatesDir, "session-start.md");
-        string rules = File.Exists(path) ? File.ReadAllText(path) : "";
-        string rpath = Path.Combine(templatesDir, "reminder.md");
-        string reminder = File.Exists(rpath) ? File.ReadAllText(rpath).Trim() : DefaultReminder;
-        return new PromptBuilder(rules, reminder);
-    }
-
-    public string Rules => rules;
 
     public string Build(string request, IReadOnlyList<Attachment> attachments, bool includeRules)
     {

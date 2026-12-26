@@ -212,6 +212,66 @@ public sealed class CdpBrowserDriver(CdpBrowserOptions options) : IBrowserDriver
         await SendAsync("Input.dispatchMouseEvent", new { type = "mouseReleased", x, y, button = "left", clickCount = 1 }, ct).ConfigureAwait(false);
     }
 
+    public async Task<DownloadedFile> DownloadAsync(string cssSelector, string directory, TimeSpan startTimeout, TimeSpan timeout, CancellationToken ct)
+    {
+        var conn = _conn ?? throw new CdpException("ブラウザに接続していません。");
+        var began = new TaskCompletionSource<(string Guid, string Name, string Url)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ended = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(); // guid → completed / canceled
+        using var progress = new SemaphoreSlim(0);
+
+        void OnDownload(string method, JsonElement p, string? _)
+        {
+            if (method == "Browser.downloadWillBegin")
+                began.TrySetResult((p.GetProperty("guid").GetString()!, p.GetProperty("suggestedFilename").GetString() ?? "", p.GetProperty("url").GetString() ?? ""));
+            else if (method == "Browser.downloadProgress" && p.GetProperty("state").GetString() is "completed" or "canceled")
+            {
+                ended[p.GetProperty("guid").GetString()!] = p.GetProperty("state").GetString()!;
+                progress.Release();
+            }
+        }
+
+        var sw = Stopwatch.StartNew();
+        string? guid = null;
+        bool done = false;
+        conn.EventReceived += OnDownload;
+        try
+        {
+            // allowAndName: 保存の確認を出さず、ファイル名を guid にして保存する
+            await conn.SendAsync("Browser.setDownloadBehavior",
+                new { behavior = "allowAndName", downloadPath = Path.GetFullPath(directory), eventsEnabled = true }, ct: ct).ConfigureAwait(false);
+            await ClickAsync(cssSelector, ct).ConfigureAwait(false);
+
+            (string Guid, string Name, string Url) b;
+            try { b = await began.Task.WaitAsync(startTimeout, ct).ConfigureAwait(false); }
+            catch (TimeoutException) { throw new TimeoutException($"クリックしましたが、{startTimeout.TotalSeconds:F0} 秒以内にダウンロードが始まりませんでした。"); }
+            guid = b.Guid;
+
+            string? state;
+            while (!ended.TryGetValue(b.Guid, out state))
+            {
+                var left = timeout - sw.Elapsed;
+                if (left <= TimeSpan.Zero || !await progress.WaitAsync(left, ct).ConfigureAwait(false))
+                    throw new TimeoutException($"ダウンロードが {timeout.TotalSeconds:F0} 秒以内に終わりませんでした。");
+            }
+            done = true;
+            if (state == "canceled") throw new CdpException("ダウンロードが取り消されました（ブラウザまたは組織の設定で止められた可能性があります）。");
+            string path = Path.Combine(directory, b.Guid);
+            if (!File.Exists(path)) throw new CdpException("ダウンロードは完了しましたが、ファイルが見つかりません。");
+            return new DownloadedFile(path, b.Name, b.Url, sw.Elapsed);
+        }
+        finally
+        {
+            conn.EventReceived -= OnDownload;
+            // 中断されていても必ず戻す。戻さないと、人が行うダウンロードの保存先まで変わったままになる
+            if (conn.IsOpen)
+            {
+                if (guid is not null && !done)
+                    try { await conn.SendAsync("Browser.cancelDownload", new { guid }, timeout: TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch (CdpException) { }
+                try { await conn.SendAsync("Browser.setDownloadBehavior", new { behavior = "default" }, timeout: TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch (CdpException) { }
+            }
+        }
+    }
+
     public async Task BringToFrontAsync(CancellationToken ct)
     {
         await SendAsync("Page.bringToFront", null, ct).ConfigureAwait(false);

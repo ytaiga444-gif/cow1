@@ -22,6 +22,7 @@
 
   <ItemGroup>
     <None Include="..\..\sites\**\*" LinkBase="sites" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\templates\**\*" LinkBase="templates" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

@@ -2,6 +2,9 @@ using System.Text.Json;
 
 namespace Cow.Browser;
 
+/// <summary>受け取ったファイル。Path は保存先（名前は一意な識別子）、SuggestedName はページが付けた名前。</summary>
+public sealed record DownloadedFile(string Path, string SuggestedName, string Url, TimeSpan Elapsed);
+
 /// <summary>
 /// ブラウザ操作の抽象。CopilotSession はこのインターフェースだけを使う。
 /// 実装: <see cref="Cdp.CdpBrowserDriver"/>（将来 WebView2 版を追加）。
@@ -30,6 +33,13 @@ public interface IBrowserDriver : IAsyncDisposable
 
     /// <summary>CSS セレクタに一致する最初の要素の中心をマウスでクリックする。</summary>
     Task ClickAsync(string cssSelector, CancellationToken ct);
+
+    /// <summary>
+    /// 要素をクリックし、始まったダウンロードを directory に受け取って完了まで待つ。
+    /// 受け取る間だけブラウザの保存先を変え、終わったら（失敗・中断でも）元に戻す。
+    /// 始まらない、または終わらない場合は TimeoutException。
+    /// </summary>
+    Task<DownloadedFile> DownloadAsync(string cssSelector, string directory, TimeSpan startTimeout, TimeSpan timeout, CancellationToken ct);
 
     /// <summary>ブラウザのウィンドウ・タブを前面に出す（ログインなど人の操作が必要なとき）。</summary>
     Task BringToFrontAsync(CancellationToken ct);

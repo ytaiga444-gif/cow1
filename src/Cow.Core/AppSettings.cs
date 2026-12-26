@@ -59,6 +59,9 @@ public sealed class UserState
 {
     public string? LastWorkspace { get; set; }
 
+    /// <summary>最後に選んだ回答ルールのテンプレート（<see cref="Chat.PromptTemplate"/> の Id）。</summary>
+    public string? LastTemplate { get; set; }
+
     public static string DefaultPath => Path.Combine(AppSettings.Expand(@"%LOCALAPPDATA%\cow1"), "state.json");
 
     public static UserState Load(string path)
