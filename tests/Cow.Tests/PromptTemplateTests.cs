@@ -63,11 +63,11 @@ public sealed class PromptTemplateTests
         var errors = new List<string>();
         var list = PromptTemplate.LoadAll(Path.Combine(AppContext.BaseDirectory, "templates"), errors);
         Assert.IsEmpty(errors);
-        CollectionAssert.AreEqual(new[] { "session-start", "zip" }, list.Select(t => t.Id).ToArray());
+        CollectionAssert.AreEqual(new[] { "01.session-start-zip", "02.session-start-codeblock", "03.change-zip", "04.change-codeblock" }, list.Select(t => t.Id).ToArray());
 
         string Later(PromptTemplate t) => new PromptBuilder(t.Rules, t.Reminder).Build("依頼", [], includeRules: false);
-        StringAssert.Contains(Later(list[0]), "コードブロック");
-        StringAssert.Contains(Later(list[1]), "zip");
-        Assert.DoesNotContain("<!--", list[0].Rules + list[1].Rules);
+        foreach (int i in new[] { 0, 2 }) StringAssert.Contains(Later(list[i]), "1 つの zip");
+        foreach (int i in new[] { 1, 3 }) StringAssert.Contains(Later(list[i]), "コードブロック");
+        foreach (var t in list) Assert.DoesNotContain("<!--", t.Rules + t.Reminder);
     }
 }
