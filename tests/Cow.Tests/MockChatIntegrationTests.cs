@@ -65,6 +65,32 @@ public sealed class MockChatIntegrationTests
     }
 
     [TestMethod]
+    public async Task 画像添付の調査は部品の増減を記録し中断しても結果を返す()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var survey = AttachmentSurvey.RunAsync(_driver!, _session!.Site, TimeSpan.FromSeconds(30), null, cts.Token);
+        await Task.Delay(600);
+        await _driver!.EvaluateAsync("""
+            (() => {
+              const d = document.createElement("div"); d.id = "att";
+              d.innerHTML = "<div role=progressbar aria-label=up>.</div><img alt=pic src=data:image/gif;base64,R0lGODlhAQABAAAAACw=><input type=file accept=image/png hidden>";
+              document.querySelector("#bar").append(d); return true;
+            })()
+            """, cts.Token);
+        await Task.Delay(600);
+        await _driver.EvaluateAsync("document.querySelector('#att').remove()", cts.Token);
+        await Task.Delay(600);
+        cts.Cancel();
+        string s = await survey;
+
+        StringAssert.Contains(s, "aria-label=\"送信\"");
+        StringAssert.Contains(s, "+ img[alt=\"pic\"][src=data:]");
+        StringAssert.Contains(s, "+ input[type=\"file\"][accept=\"image/png\"] (非表示)");
+        StringAssert.Contains(s, "- div[role=\"progressbar\"][aria-label=\"up\"]");
+        Assert.DoesNotContain("R0lGOD", s);
+    }
+
+    [TestMethod]
     public async Task 複数行のテキストを送信できる_2回目は新しい応答を取る()
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));

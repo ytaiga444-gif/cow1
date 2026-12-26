@@ -125,6 +125,10 @@ public sealed class MainForm : Form
 
         _btnTools.DropDownItems.Add("セレクタ診断", null, async (_, _) => await RunAsync("セレクタ診断", DiagnoseAsync));
         _btnTools.DropDownItems.Add("画面調査", null, async (_, _) => await RunAsync("画面調査", SurveyAsync));
+        // 普段は使わないので隠しておき、Shift を押しながら［診断］を開いたときだけ出す
+        var miAttachSurvey = _btnTools.DropDownItems.Add("画像添付の調査（60 秒）", null, async (_, _) => await RunAsync("画像添付の調査", SurveyAttachmentAsync));
+        miAttachSurvey.Visible = false;
+        _btnTools.DropDownOpening += (_, _) => miAttachSurvey.Visible = ModifierKeys.HasFlag(Keys.Shift);
         _btnTools.DropDownItems.Add("最後の応答を再解析", null, async (_, _) => await RunAsync("再解析", ReparseLastAsync));
 
         var tool = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(4, 2, 4, 2) };
@@ -185,6 +189,12 @@ public sealed class MainForm : Form
         var inputPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(4) };
         inputPanel.Controls.Add(_input);
         inputPanel.Controls.Add(side);
+        inputPanel.Controls.Add(new Label
+        {
+            Dock = DockStyle.Top, Height = LogicalToDeviceUnits(40), AutoEllipsis = true, ForeColor = Color.DimGray,
+            Text = "画像も送るには: ① cow1 が開いた Edge の入力欄に画像を貼り付ける（Ctrl+V。送信はしない）\n"
+                 + "　　　　　　　② 下の欄に依頼を書いて送信する　※ ①の後に［新しい会話］は押さない",
+        });
 
         var right = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal };
         right.Panel1.Controls.Add(_splitChatPlan);
@@ -204,7 +214,7 @@ public sealed class MainForm : Form
         Load += (_, _) =>
         {
             main.SplitterDistance = LogicalToDeviceUnits(280);
-            right.SplitterDistance = Math.Max(200, right.Height - LogicalToDeviceUnits(160));
+            right.SplitterDistance = Math.Max(200, right.Height - LogicalToDeviceUnits(200));
             _splitChatPlan.SplitterDistance = Math.Max(150, _splitChatPlan.Height * 55 / 100);
             _input.Focus();
         };
@@ -716,6 +726,18 @@ public sealed class MainForm : Form
                     : $"    {(c.Count > 0 ? "●" : "○")} {c.Selector}  → 一致 {c.Count}（表示 {c.Visible}）");
         }
         AppendCode("セレクタ診断（● = 一致あり。各キーは上から順に使われる）", sb.ToString());
+    }
+
+    private async Task SurveyAttachmentAsync(CancellationToken ct)
+    {
+        await EnsureConnectedAsync(ct);
+        AppendSystem("60 秒間、画面の変化を記録します。ブラウザの入力欄に画像を貼り付けてください（送信はしないでください）。［中断］で早めに終えられます。");
+        await _driver!.BringToFrontAsync(ct);
+        var remaining = new Progress<TimeSpan>(t => { if (_cts is not null) SetStatus($"画像添付の調査: 記録中…（残り {t.TotalSeconds:F0} 秒）"); });
+        string result = await AttachmentSurvey.RunAsync(_driver, CurrentSite!, TimeSpan.FromSeconds(60), remaining, ct);
+        AppendCode("画像添付の調査", result);
+        _log.Info("画像添付の調査:\n" + result);
+        SetStatus("画像添付の調査が終わりました");
     }
 
     private async Task SurveyAsync(CancellationToken ct)
