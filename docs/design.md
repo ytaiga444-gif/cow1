@@ -28,7 +28,6 @@ Copilot を「頭脳」として使い、**ファイルの作成・更新は手�
 | 外部ライブラリ | 原則使わない。BCL（`ClientWebSocket`、`System.Text.Json` など）で作る |
 | 対話 | 人との対話が中心。ファイルへの書き込みは必ず人の承認を経る |
 | 配布 | AS-IS のフリーソフト。MIT License で GitHub 公開を予定 |
-| バージョン管理 | 初期リリースまでは使わない |
 
 ### 1.2 やらないこと（初期スコープ外）
 
@@ -82,7 +81,7 @@ cow1/
 | `PromptBuilder` | テンプレートとユーザーの指示、添付するファイルから送信テキストを作る |
 | `ResponseParser` | 応答から「ファイル提案」を取り出す（§6） |
 | `Workspace` | 作業フォルダの範囲内に限ったファイルの読み書き、バックアップ、差分 |
-| `AgentController` | 対話の状態遷移を管理する（§7） |
+| `MainForm`（`Cow.App`） | メイン画面。接続 → 送信 → 解析 → 提案の確認 → 適用 / 元に戻す、という処理の流れもここで管理する（§7） |
 | `CommandRunner` | ビルドなど、許可されたコマンドの実行（Phase 3） |
 
 ---
@@ -269,17 +268,33 @@ Copilot の画面に表示される時点で、Markdown は HTML に変換され
 
 ---
 
-## 7. エージェントの状態遷移
+## 7. 処理の流れと状態
+
+流れの管理は `MainForm` が行う。状態遷移専用のクラスや、全体の状態を表す enum は設けていない。
 
 ```
-Idle ──送信──▶ Sending ──▶ Waiting ──完了──▶ Parsing ──▶ Reviewing ──適用──▶ Applying ──▶ Idle
-  ▲                           │                    │              │
-  │                           ├─タイムアウト/中断──▶ Error          └─やり直しを依頼──▶ Sending
-  └──────────────── NeedLogin ◀─ログインしていない─┘
+待機中 ─送信─▶ 接続・準備の確認 ─▶ 送信中 ─▶ 応答待ち ─▶ 受信中 ─▶ 解析 ─▶ 待機中
+                 （入力欄がなければ、                                （提案があれば一覧を表示）
+                   ログインを待つ）
+
+提案一覧（差分を確認） ─適用─▶ 書き込み（［元に戻す］で取り消せる）
+                       └破棄─▶ 一覧を閉じる
 ```
 
-- どの状態からでも「中断」できる（`CancellationToken`）
-- UI スレッドを止めない。処理はすべて `async` で行い、状態の変化をイベントで UI に伝える
+| 段階 | 担当 |
+|---|---|
+| 接続・準備の確認、ログイン待ち | `MainForm.EnsureConnectedAsync` → `CopilotSession.WaitUntilReadyAsync` |
+| 送信中・応答待ち・受信中 | `CopilotSession.SendAsync`。進み具合は `ChatPhase`（`Sending` / `WaitingFirstToken` / `Streaming` / `Done`）で通知する |
+| 解析と一覧の表示 | `ResponseParser.Parse` → `MainForm.HandleProposals` → `Workspace.Plan` |
+| 適用・元に戻す | `MainForm.ApplyChecked` / `UndoLast` → `Workspace.Apply` / `Undo` |
+
+- ブラウザを使う処理（接続、送信、新しい会話、診断など）は `MainForm.RunAsync` を通し、同時に 1 つだけ実行する。
+  実行中かどうかは `CancellationTokenSource`（`_cts`）の有無で判定する
+- `RunAsync` で実行中の処理は［中断］で止められる（`CancellationToken`）。中断とエラーの表示も `RunAsync` にまとめ、終わったら次の操作を受け付ける
+- ブラウザを使う処理は `async` で行って UI スレッドを止めず、進み具合は `IProgress<T>` で UI に伝える。
+  適用と元に戻す処理は UI スレッドで同期的に行うため、中断の対象にならない
+- 応答の開始がタイムアウトした場合はエラーにする。受信の途中でタイムアウトした場合は、そこまでの内容を応答として扱う
+- 作業フォルダが未選択のときに受け取った提案は保持しておき、フォルダを選んだ時点で一覧に表示する
 
 ---
 
@@ -316,8 +331,11 @@ Idle ──送信──▶ Sending ──▶ Waiting ──完了──▶ Parsi
   "workspace": {
     "exclude": [".git/", "bin/", "obj/", ".cow/", "*.exe", "*.dll"],
     "newFileEncoding": "utf-8",
-    "newFileLineEnding": "crlf"
+    "newFileLineEnding": "crlf",
+    "maxFileBytes": 1048576,                       // これより大きいファイルは添付も更新もしない（バイト）
+    "maxTreeFiles": 5000                           // ファイルツリーに表示するファイル数の上限
   },
+  "viewer": "notepad.exe",                         // ファイルツリーでダブルクリックしたファイルを開くプログラム
   "commands": {                                    // Phase 3
     "allowed": ["dotnet build", "dotnet test"]
   },
@@ -390,7 +408,7 @@ Idle ──送信──▶ Sending ──▶ Waiting ──完了──▶ Parsi
 |---|---|---|
 | 0 ✔ | 試作: CDP クライアント、Edge の起動と接続、Copilot へのテキスト送信、応答の取得 | 最小限の画面から「こんにちは」を送り、応答の本文を取得して表示できる（2026-12-18 実機確認済み） |
 | 1 ✔ | ファイル提案の取り決め、`ResponseParser`、`Workspace`、適用画面（差分・バックアップ） | 仕様を送ると、複数のファイルが作られ、元に戻すこともできる（実機確認済み。Copilot のコードエディタ形式のコードブロックにも対応） |
-| 2 △ | 対話の画面を仕上げる（ファイルツリー、添付、会話の履歴、設定画面、セレクタの診断） | 日常的に使える（済: ファイルツリー、添付、ダブルクリックでメモ帳表示、セレクタの診断・画面調査。未: 会話の履歴、設定画面、長いプロンプトの分割） |
+| 2 △ | 対話の画面を仕上げる（ファイルツリー、添付、会話の履歴、設定画面、セレクタの診断） | 日常的に使える（済: ファイルツリー、添付、ダブルクリックでメモ帳表示、セレクタの診断・画面調査。未: 会話の履歴、設定画面、長いプロンプトの分割、ファイル提案の［やり直しを依頼］） |
 | 3 | 許可したコマンドの実行と、エラーを Copilot に返す流れ | 「ビルドが失敗したら直してもらう」を 1 ボタンで回せる |
 | 4 | WebView2 方式（任意） | 設定で方式を切り替えられる |
 | 5 △ | 配布の準備（README、ライセンス、zip の作成） | 初期リリース（済: `LICENSE.txt`（MIT）、バージョン情報画面、`publish.ps1` による 2 種類の zip。未: 利用者向け README、GitHub での公開） |

@@ -23,13 +23,16 @@ public sealed class MainForm : Form
     private CancellationTokenSource? _cts;
 
     private Workspace? _workspace;
-    private readonly Dictionary<string, string> _attachments = new(StringComparer.OrdinalIgnoreCase); // 相対パス → 内容
+    private readonly Dictionary<string, long> _attachments = new(StringComparer.OrdinalIgnoreCase); // 相対パス → バイト数（文字数の概算用。中身は送信の直前に読む）
     private ParseResult? _pendingParse;          // 作業フォルダ未選択のときに受け取った提案
     private List<PlannedChange> _plan = [];
     private bool _treeUpdating;
+    private List<string>? _treeFiles;            // ツリーに表示中の一覧（null = 次の更新で必ず作り直す）
+    private bool _refreshPending;                // 処理中に更新の要求があった（終わったら更新する）
+    private bool _refreshFailed;                 // 一覧の取得に失敗中（自動更新のたびに同じ警告を出さないため）
 
     // ---- UI ----
-    private readonly ToolStripComboBox _cmbSite = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 220 };
+    private readonly ToolStripComboBox _cmbSite = new() { DropDownStyle = ComboBoxStyle.DropDownList, AutoSize = false, Width = 200 };
     private readonly ToolStripButton _btnConnect = new("接続");
     private readonly ToolStripButton _btnNewChat = new("新しい会話");
     private readonly ToolStripButton _btnShowBrowser = new("ブラウザを表示");
@@ -39,8 +42,13 @@ public sealed class MainForm : Form
     private readonly ToolStripButton _btnCancel = new("中断") { Enabled = false };
 
     private readonly SafeCheckTreeView _tree = new() { Dock = DockStyle.Fill, CheckBoxes = true, HideSelection = false, BorderStyle = BorderStyle.None };
-    private readonly Label _lblWorkspace = new() { Dock = DockStyle.Top, Height = 40, AutoEllipsis = true, Padding = new Padding(4), Text = "作業フォルダ: （未選択）" };
+    private readonly Label _lblWorkspace = new() { Dock = DockStyle.Top, Height = 46, AutoEllipsis = true, Padding = new Padding(4), Text = "作業フォルダ: （未選択）" };
     private readonly Label _lblAttach = new() { Dock = DockStyle.Bottom, Height = 22, Padding = new Padding(4, 3, 0, 0), Text = "添付: なし" };
+
+    // 読み終わる前に消えないよう、表示時間は最長にする
+    private readonly ToolTip _attachTip = new() { AutoPopDelay = short.MaxValue, InitialDelay = 200, ToolTipTitle = "☑ チェックしたファイルを、次の送信に添付します" };
+    private const string AttachHelp =
+        "・内容は送信の直前に読み込みます\n・送信後もチェックは残ります\n\n一覧は、この画面に戻ると自動で更新されます（F5 で手動更新）";
 
     private readonly RichTextBox _chat = NewViewer();
     private readonly RichTextBox _logView = NewViewer();
@@ -108,6 +116,11 @@ public sealed class MainForm : Form
 
     private void BuildLayout()
     {
+        // 固定の寸法は 100% 表示での値。拡大率に合わせないと文字が欠ける
+        foreach (Control c in new Control[] { _lblWorkspace, _lblAttach, _btnSend, _btnPreview, _chkRules, _lblCount })
+            c.Height = LogicalToDeviceUnits(c.Height);
+        _cmbSite.Width = LogicalToDeviceUnits(_cmbSite.Width);
+
         _btnTools.DropDownItems.Add("セレクタ診断", null, async (_, _) => await RunAsync("セレクタ診断", DiagnoseAsync));
         _btnTools.DropDownItems.Add("画面調査", null, async (_, _) => await RunAsync("画面調査", SurveyAsync));
         _btnTools.DropDownItems.Add("最後の応答を再解析", null, async (_, _) => await RunAsync("再解析", ReparseLastAsync));
@@ -128,11 +141,15 @@ public sealed class MainForm : Form
         tool.Items.Add(help);
 
         // 左: 作業フォルダのツリー
-        var btnRefresh = new Button { Text = "更新", Dock = DockStyle.Top, Height = 26 };
-        btnRefresh.Click += (_, _) => RefreshTree();
+        var treeMenu = new ContextMenuStrip();
+        var miRefresh = new ToolStripMenuItem("最新の情報に更新") { ShortcutKeyDisplayString = "F5" }; // F5 は ProcessCmdKey で受ける
+        miRefresh.Click += (_, _) => RequestRefresh(manual: true);
+        treeMenu.Items.Add(miRefresh);
+        treeMenu.Opening += (_, _) => miRefresh.Enabled = _workspace is not null;
+        _tree.ContextMenuStrip = treeMenu;
         var left = new Panel { Dock = DockStyle.Fill };
         left.Controls.Add(_tree);
-        left.Controls.Add(btnRefresh);
+        left.Controls.Add(BuildAttachHint());
         left.Controls.Add(_lblWorkspace);
         left.Controls.Add(_lblAttach);
 
@@ -145,11 +162,11 @@ public sealed class MainForm : Form
         _lvPlan.Columns.Add("パス", 360);
         _lvPlan.Columns.Add("変更", 90);
         _lvPlan.Columns.Add("備考", 360);
-        var planButtons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 38, Padding = new Padding(2) };
+        var planButtons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = LogicalToDeviceUnits(38), Padding = new Padding(2) };
         planButtons.Controls.AddRange([_btnDiff, _btnApply, _btnDiscard]);
         var planHeader = new Label
         {
-            Dock = DockStyle.Top, Height = 22, Padding = new Padding(4, 3, 0, 0), Font = new Font(Font, FontStyle.Bold),
+            Dock = DockStyle.Top, Height = LogicalToDeviceUnits(22), Padding = new Padding(4, 3, 0, 0), Font = new Font(Font, FontStyle.Bold),
             Text = "ファイル提案（ダブルクリックで差分。チェックしたものだけ書き込みます）",
         };
         _splitChatPlan.Panel1.Controls.Add(tabs);
@@ -158,7 +175,7 @@ public sealed class MainForm : Form
         _splitChatPlan.Panel2.Controls.Add(planButtons);
 
         // 右下: 入力
-        var side = new Panel { Dock = DockStyle.Right, Width = 170, Padding = new Padding(4, 0, 0, 0) };
+        var side = new Panel { Dock = DockStyle.Right, Width = LogicalToDeviceUnits(170), Padding = new Padding(4, 0, 0, 0) };
         side.Controls.Add(_lblCount);
         side.Controls.Add(_chkRules);
         side.Controls.Add(_btnPreview);
@@ -184,11 +201,32 @@ public sealed class MainForm : Form
 
         Load += (_, _) =>
         {
-            main.SplitterDistance = 280;
-            right.SplitterDistance = Math.Max(200, right.Height - 160);
+            main.SplitterDistance = LogicalToDeviceUnits(280);
+            right.SplitterDistance = Math.Max(200, right.Height - LogicalToDeviceUnits(160));
             _splitChatPlan.SplitterDistance = Math.Max(150, _splitChatPlan.Height * 55 / 100);
             _input.Focus();
         };
+    }
+
+    /// <summary>ツリーの上に置く「チェックで添付」の案内。マウスを乗せると説明を出す。</summary>
+    private Panel BuildAttachHint()
+    {
+        int size = Font.Height; // 文字の拡大率に合わせる
+        var icon = new PictureBox
+        {
+            Dock = DockStyle.Left, Width = size + 6, SizeMode = PictureBoxSizeMode.CenterImage,
+            Image = SystemIcons.GetStockIcon(StockIconId.Info, size).ToBitmap(),
+        };
+        var text = new Label
+        {
+            Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft, Text = "チェックで添付",
+            AccessibleDescription = _attachTip.ToolTipTitle + "\n" + AttachHelp,
+        };
+        var panel = new Panel { Dock = DockStyle.Top, Height = size + 8, Padding = new Padding(2, 0, 0, 0) };
+        panel.Controls.Add(text);
+        panel.Controls.Add(icon);
+        foreach (Control c in new Control[] { panel, icon, text }) _attachTip.SetToolTip(c, AttachHelp);
+        return panel;
     }
 
     private void WireEvents()
@@ -223,6 +261,7 @@ public sealed class MainForm : Form
         _input.TextChanged += (_, _) => UpdateCount();
         _chkRules.CheckedChanged += (_, _) => UpdateCount();
 
+        Activated += (_, _) => RequestRefresh(manual: false);
         _tree.AfterCheck += OnTreeAfterCheck;
         _tree.NodeMouseDoubleClick += OnTreeNodeDoubleClick;
 
@@ -239,6 +278,7 @@ public sealed class MainForm : Form
             AppendSystem("ファイル提案を破棄しました。");
         };
 
+        Disposed += (_, _) => _attachTip.Dispose();
         FormClosing += async (_, _) =>
         {
             _cts?.Cancel();
@@ -293,10 +333,34 @@ public sealed class MainForm : Form
 
     // ================= 送信 =================
 
-    private string BuildPrompt(out List<Attachment> attachments)
+    /// <summary>添付するファイルを読み込む。1 件でも読めなければ理由を表示して null（送信しない）。</summary>
+    private IReadOnlyList<Attachment>? LoadAttachments()
     {
-        attachments = _attachments.OrderBy(a => a.Key, StringComparer.OrdinalIgnoreCase).Select(a => new Attachment(a.Key, a.Value)).ToList();
-        return _prompt.Build(_input.Text, attachments, _chkRules.Checked);
+        if (_workspace is null || _attachments.Count == 0) return [];
+        var r = AttachmentLoader.Load(_workspace, _attachments.Keys);
+        if (r.Errors.Count == 0) return r.Attachments;
+
+        foreach (var e in r.Errors) _log.Warn($"添付できません: {e.Path}（{e.Reason}）");
+        string list = string.Join("\n", r.Errors.Take(15).Select(e => $"  {e.Path}\n      {e.Reason}"))
+                    + (r.Errors.Count > 15 ? $"\n  …ほか {r.Errors.Count - 15} 件（ログを参照）" : "");
+        var uncheck = new TaskDialogButton("読めないファイルのチェックを外す");
+        var close = new TaskDialogButton("閉じる");
+        var page = new TaskDialogPage
+        {
+            Caption = "送信できません",
+            Heading = "添付できないファイルがあるため、送信を中止しました。",
+            Text = list,
+            Icon = TaskDialogIcon.Warning,
+            Buttons = { uncheck, close },
+            DefaultButton = close,
+            AllowCancel = true,
+        };
+        if (TaskDialog.ShowDialog(this, page) == uncheck)
+        {
+            UncheckFiles(r.Errors.Select(e => e.Path));
+            AppendSystem($"読めないファイル {r.Errors.Count} 件のチェックを外しました。残りの添付を確認して、もう一度送信してください。");
+        }
+        return null;
     }
 
     private async Task SendAsync(bool preview)
@@ -305,7 +369,9 @@ public sealed class MainForm : Form
         string request = _input.Text.Trim();
         if (request.Length == 0) { _input.Focus(); return; }
 
-        string prompt = BuildPrompt(out var attachments);
+        // ここで読んだ内容を確認画面に出し、そのまま送る（確認後に読み直さない）
+        if (LoadAttachments() is not { } attachments) return;
+        string prompt = _prompt.Build(_input.Text, attachments, _chkRules.Checked);
         int max = CurrentSite?.Limits.MaxPromptChars ?? int.MaxValue;
         if (prompt.Length > max)
         {
@@ -498,6 +564,9 @@ public sealed class MainForm : Form
         try { _state.Save(UserState.DefaultPath); } catch (IOException) { }
 
         _attachments.Clear();
+        _treeFiles = null;
+        _refreshFailed = false;
+        _tree.Nodes.Clear(); // 前のフォルダの開閉状態を引き継がない
         ClearPlan();
         RefreshTree();
         AppendSystem($"作業フォルダ: {_workspace.Root}");
@@ -509,6 +578,23 @@ public sealed class MainForm : Form
         }
     }
 
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == Keys.F5) { RequestRefresh(manual: true); return true; }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    /// <summary>ツリーの更新を求める（画面に戻ったとき・F5・右クリックメニュー）。処理中なら終わった後に行う。</summary>
+    private void RequestRefresh(bool manual)
+    {
+        if (_workspace is null) return;
+        if (_cts is not null) { _refreshPending = true; return; }
+        if (manual) _refreshFailed = false; // 手動のときは、同じ失敗でも改めて知らせる
+        RefreshTree();
+        if (manual && !_refreshFailed) SetStatus($"ファイル一覧を更新しました（{_treeFiles?.Count ?? 0:N0} 件）");
+    }
+
+    /// <summary>ファイルの増減をツリーに反映する。増減がなければツリーは作り直さない。</summary>
     private void RefreshTree()
     {
         _lblWorkspace.Text = _workspace is null ? "作業フォルダ: （未選択）" : "作業フォルダ:\n" + _workspace.Root;
@@ -518,40 +604,34 @@ public sealed class MainForm : Form
         try { files = _workspace.EnumerateFiles(); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            AppendSystem("⚠ ファイル一覧を取得できません: " + ex.Message, Color.Firebrick);
+            if (!_refreshFailed) AppendSystem("⚠ ファイル一覧を取得できません: " + ex.Message, Color.Firebrick);
+            _refreshFailed = true;
             return;
         }
+        _refreshFailed = false;
 
-        // 消えたファイルは添付から外し、残っているものは読み直す（適用で内容が変わるため）
+        // 消えたファイルは添付から外し、残っているものはサイズを取り直す（適用で変わるため）
+        var existing = files.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var gone = new List<string>();
         foreach (var key in _attachments.Keys.ToList())
         {
-            var t = files.Contains(key, StringComparer.OrdinalIgnoreCase) ? _workspace.ReadText(key, out _) : null;
-            if (t is null) _attachments.Remove(key); else _attachments[key] = t.Text;
+            var size = existing.Contains(key) ? _workspace.GetFileSize(key) : null;
+            if (size is null) { _attachments.Remove(key); gone.Add(key); }
+            else _attachments[key] = size.Value;
         }
+        if (gone.Count > 0)
+            AppendSystem($"⚠ 一覧からなくなったため、添付から外しました: {string.Join(", ", gone.Take(15))}{(gone.Count > 15 ? $" …ほか {gone.Count - 15} 件" : "")}", Color.DarkOrange);
+
+        if (_treeFiles is not null && _treeFiles.SequenceEqual(files, StringComparer.Ordinal))
+        {
+            UpdateCount();
+            return;
+        }
+        _treeFiles = files;
 
         _treeUpdating = true;
-        _tree.BeginUpdate();
-        _tree.Nodes.Clear();
-        foreach (var f in files)
-        {
-            var parts = f.Split('/');
-            var nodes = _tree.Nodes;
-            for (int i = 0; i < parts.Length; i++)
-            {
-                bool isFile = i == parts.Length - 1;
-                string key = (isFile ? "f:" : "d:") + string.Join("/", parts[..(i + 1)]);
-                var node = nodes[key] ?? nodes.Add(key, parts[i]);
-                if (isFile)
-                {
-                    node.Tag = f;
-                    node.Checked = _attachments.ContainsKey(f);
-                }
-                else node.ForeColor = Color.SteelBlue;
-                nodes = node.Nodes;
-            }
-        }
-        _tree.EndUpdate();
-        _treeUpdating = false;
+        try { _tree.SetFiles(files, _attachments.ContainsKey); }
+        finally { _treeUpdating = false; }
         if (files.Count >= _settings.Workspace.MaxTreeFiles)
             AppendSystem($"⚠ ファイルが多いため、先頭の {_settings.Workspace.MaxTreeFiles} 件だけ表示しています。", Color.DarkOrange);
         UpdateCount();
@@ -594,20 +674,23 @@ public sealed class MainForm : Form
     private string ViewerPath() =>
         AppSettings.Expand(string.IsNullOrWhiteSpace(_settings.Viewer) ? "notepad.exe" : _settings.Viewer);
 
+    private void UncheckFiles(IEnumerable<string> paths)
+    {
+        foreach (var p in paths) _attachments.Remove(p);
+        _treeUpdating = true;
+        try { _tree.SyncChecks(_attachments.ContainsKey); }
+        finally { _treeUpdating = false; }
+        UpdateCount();
+    }
+
     private void SetChecked(TreeNode node, bool on)
     {
         node.Checked = on;
         if (node.Tag is string rel)
         {
-            if (!on) { _attachments.Remove(rel); return; }
-            string? err = "作業フォルダが未選択です。";
-            var t = _workspace?.ReadText(rel, out err);
-            if (t is null)
-            {
-                node.Checked = false;
-                AppendSystem($"⚠ 添付できません: {rel}（{err}）", Color.DarkOrange);
-            }
-            else _attachments[rel] = t.Text;
+            // 中身は読まない。読めるかどうかは送信の直前に確かめる
+            if (on) _attachments[rel] = _workspace?.GetFileSize(rel) ?? 0;
+            else _attachments.Remove(rel);
             return;
         }
         foreach (TreeNode child in node.Nodes) SetChecked(child, on);
@@ -671,6 +754,7 @@ public sealed class MainForm : Form
             _cts.Dispose();
             _cts = null;
             UpdateUi();
+            if (_refreshPending && !IsDisposed) { _refreshPending = false; RefreshTree(); }
         }
     }
 
@@ -690,11 +774,18 @@ public sealed class MainForm : Form
 
     private void UpdateCount()
     {
-        int chars = BuildPrompt(out var att).Length;
+        // 添付の中身は読まないので、バイト数を文字数とみなす（日本語が多いと実際より大きく出る）。
+        // 上限の判定は送信時に実際の文字数で行う。
+        int typed = _prompt.Build(_input.Text, [], _chkRules.Checked).Length;
+        long attached = _attachments.Values.Sum();
+        long total = typed + attached;
+        bool estimated = _attachments.Count > 0;
         int max = CurrentSite?.Limits.MaxPromptChars ?? 0;
-        _lblCount.Text = $"{chars:N0} / {max:N0} 文字";
-        _lblCount.ForeColor = max > 0 && chars > max ? Color.Firebrick : Color.DimGray;
-        _lblAttach.Text = att.Count == 0 ? "添付: なし" : $"添付: {att.Count} 件 / {att.Sum(a => a.Text.Length):N0} 文字";
+        _lblCount.Text = $"{(estimated ? "約 " : "")}{total:N0} / {max:N0} 文字";
+        _lblCount.ForeColor = max <= 0 || total <= max ? Color.DimGray
+            : typed > max ? Color.Firebrick      // 添付なしでも確実に超えている
+            : Color.DarkOrange;                  // 超えている可能性がある
+        _lblAttach.Text = estimated ? $"添付: {_attachments.Count} 件 / 約 {attached:N0} 文字" : "添付: なし";
     }
 
     private void SetStatus(string s) => _status.Text = s;

@@ -117,6 +117,14 @@ public sealed class Workspace
         }
     }
 
+    /// <summary>ファイルのバイト数（中身は読まない）。ファイルがないか、対象外のパスなら null。</summary>
+    public long? GetFileSize(string relative)
+    {
+        if (!TryResolve(relative, out var full, out _, out _)) return null;
+        var info = new FileInfo(full);
+        return info.Exists ? info.Length : null;
+    }
+
     /// <summary>添付用にテキストとして読む。読めない場合は error。</summary>
     public TextContent? ReadText(string relative, out string? error)
     {
